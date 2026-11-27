@@ -54,33 +54,479 @@ import threading
 import time
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import ConfigDict, Field, RootModel, WithJsonSchema
 
 from rag._bm25 import BM25Retriever
 from rag.retriever import Chunk, Retriever
 
 
-# 위키 읽기 도구 표지 — 서버에 아무것도 남기지 않는 것만(wiki_ask 는 답이 없으면 질문을 남겨 빠진다). 게이트웨이는
-# 앱이 단 표지를 그대로 넘겨 읽기 전용 PAT 에 이 도구만 열고, 분석 루틴 단계(routine_read)도 표지를 이름보다 먼저 본다
-# (빼면 wiki_lint_report 처럼 조회 낱말이 없는 이름은 닫힌다). MCP SDK 는 박스의 호스트 판이라(cae00 판 모름) 표지를 못 받는
-# 낡은 판이면 표지만 빼고 도구는 그대로 띄운다 — 표지 하나 때문에 서버가 뜨지 못하면 안 된다.
+# 도구 표지 — 모든 도구가 읽기 · 쓰기를 밝힌다. 읽기는 서버에 아무것도 남기지 않는 것만(wiki_ask 는 답이 없으면 질문을 남겨
+# 빠진다). 게이트웨이는 앱이 단 표지를 그대로 넘겨 읽기 전용 PAT 에 readOnlyHint 도구만 열고, 분석 루틴 단계(routine_read)도 표지를
+# 이름보다 먼저 본다(빼면 wiki_lint_report 처럼 조회 낱말이 없는 이름은 닫힌다). MCP SDK 는 박스의 호스트 판이라(cae00 판 모름)
+# 표지를 못 받는 낡은 판이면 표지만 빼고 도구는 그대로 띄운다 — 표지 하나 때문에 서버가 뜨지 못하면 안 된다.
 try:
     from mcp.types import ToolAnnotations
-    _WIKI_READ: dict[str, Any] = (
-        {"annotations": ToolAnnotations(readOnlyHint=True)}
-        if "annotations" in inspect.signature(FastMCP.tool).parameters else {}
-    )
+    _ANNOTATIONS_OK = "annotations" in inspect.signature(FastMCP.tool).parameters
 except ImportError:  # pragma: no cover — 낡은 SDK
-    _WIKI_READ = {}
+    _ANNOTATIONS_OK = False
 
 # 세션을 쥐지 않는다 — 재기동 · 여러 대에서 끊기지 않는다. 서버 → 클라이언트 채널(알림 · sampling · elicitation)을 쓰지 않아 잃는
 # 것이 없다. 인자가 없는 낡은 SDK 는 예전처럼 뜬다.
 _STATELESS: dict[str, Any] = (
     {"stateless_http": True} if "stateless_http" in inspect.signature(FastMCP.__init__).parameters else {}
 )
+
+
+def _hints(*, read: bool, destructive: bool = False, idempotent: bool = False, world: bool = False) -> dict[str, Any]:
+    """mcp.tool 에 넘길 표지. world=True 면 MX 백서 밖(공개 웹)을 부른다 — 나머지는 MX 백서 API 안에서 닫힌다."""
+    if not _ANNOTATIONS_OK:
+        return {}
+    if read:
+        return {"annotations": ToolAnnotations(readOnlyHint=True, openWorldHint=world)}
+    return {"annotations": ToolAnnotations(readOnlyHint=False, destructiveHint=destructive,
+                                           idempotentHint=idempotent, openWorldHint=world)}
+
+
+# ── 결과 꼴 ─────────────────────────────────────────────────────────
+# SDK 1.x 는 반환 타입이 모델이면 결과를 그 모델로 검증하고(어긋나면 도구 오류) TypedDict 는 모르는 키를 버린다. 그래서 런타임
+# 타입은 dict · list 그대로 두고 스키마에만 필드를 적는다 — 나가는 결과는 바뀌지 않는다. 게이트웨이의 클라이언트는 결과를
+# outputSchema 로 검증하므로 API 가 넘기는 값은 null 을 받고, 추가 키를 받고, required 는 이 서버가 스스로 짓는 키만 둔다.
+
+
+def _f(typ: str, desc: str, **extra: Any) -> dict[str, Any]:
+    """결과 칸 하나(null 허용)."""
+    return {"type": [typ, "null"], "description": desc, **extra}
+
+
+def _obj_out(title: str, desc: str, props: dict[str, Any], required: tuple[str, ...] = ()) -> Any:
+    """dict 를 돌려주는 도구의 결과 꼴."""
+    extra: dict[str, Any] = {"description": desc, "properties": props}
+    if required:
+        extra["required"] = list(required)
+
+    class _Out(RootModel[dict[str, Any]]):
+        model_config = ConfigDict(title=title, json_schema_extra=extra)
+
+    _Out.__name__ = _Out.__qualname__ = title
+    return _Out
+
+
+def _list_out(desc: str, item: dict[str, Any], required: tuple[str, ...] = ()) -> Any:
+    """목록을 돌려주는 도구의 결과 꼴 — SDK 가 {"result": [...]} 로 싸는 것은 그대로, 항목 필드만 적는다."""
+    items: dict[str, Any] = {"type": "object", "properties": item, "additionalProperties": True}
+    if required:
+        items["required"] = list(required)
+    return Annotated[list[dict[str, Any]], WithJsonSchema({"type": "array", "description": desc, "items": items})]
+
+
+def _any(desc: str, **extra: Any) -> dict[str, Any]:
+    """API 가 그대로 넘기는 칸 — 꼴을 단정하지 않고 뜻만 적는다."""
+    return {"description": desc, **extra}
+
+
+_ID_LIST = {"type": "array", "items": {"type": "string"}}
+
+_RULE_HITS = _list_out("규칙 조각(점수 높은 차례)", {
+    "id": _f("string", "조각 id — rag://chunks/{id} 자원으로 전문을 읽는다"),
+    "heading": _f("string", "조각이 든 절 제목"),
+    "score": _f("number", "검색 점수(클수록 가깝다 — 백엔드마다 척도가 다르다)"),
+    "text": _f("string", "조각 본문"),
+}, ("id", "heading", "score", "text"))
+
+_DOC_LIST = _list_out("문서 요약 목록", {
+    "slug": _f("string", "문서 slug — 다른 도구의 slug 인자로 그대로"),
+    "title": _f("string", "제목"),
+    "part": _f("string", "파트 id(없으면 null)"),
+    "updated_at": _f("string", "마지막 고친 때(ISO 8601)"),
+}, ("slug", "title", "part", "updated_at"))
+
+_OUTLINE = _obj_out("DocumentOutline", "문서 구조 지도", {
+    "title": _f("string", "문서 제목"),
+    "etag": _f("string", "문서 판 표지(W/\"<doc_id>-<version>\") — 쓰기 도구가 스스로 다시 받으므로 옮길 필요 없다"),
+    "sections": {"type": "array", "description": "섹션(하위 섹션까지 평탄하게, 문서 차례)", "items": {
+        "type": "object", "additionalProperties": True, "properties": {
+            "id": _f("string", "섹션 id"),
+            "number": _f("string", "섹션 번호(예 '2.1', 없으면 빈 글)"),
+            "title": _f("string", "섹션 제목"),
+            "blocks": {"type": "array", "description": "최상위 블록", "items": {
+                "type": "object", "additionalProperties": True, "properties": {
+                    "id": _f("string", "블록 id"),
+                    "type": _f("string", "블록 유형(paragraph · table · chart …)"),
+                    "hint": _f("string", "블록 내용 한 줄(40자까지)"),
+                }}},
+        }}},
+}, ("title", "etag", "sections"))
+
+_SECTION = _obj_out("Section", "섹션 한 개의 DocumentJSON 그대로", {
+    "id": _any("섹션 id"),
+    "title": _any("섹션 제목"),
+    "level": _any("제목 수준(1 ~ 6)"),
+    "blocks": _any("블록 JSON 목록(컨테이너 블록 안의 블록까지 그대로)"),
+    "subsections": _any("하위 섹션(있으면)"),
+}, ("id",))
+
+_BLOCK = _obj_out("Block", "블록 한 개의 DocumentJSON 그대로", {
+    "id": _any("블록 id"),
+    "type": _any("블록 유형 — 나머지 키는 유형마다 다르다(query_rules 로 작성법)"),
+}, ("id",))
+
+_CREATED_DOC = _obj_out("CreatedDocument", "만든 문서", {
+    "slug": _f("string", "새 문서 slug"),
+    "url": _f("string", "화면 경로(/docs/<slug>)"),
+}, ("slug", "url"))
+
+_BLOCK_ID = _obj_out("InsertedBlock", "넣은 블록", {"block_id": _f("string", "새 블록 id")}, ("block_id",))
+_OK = _obj_out("Done", "끝남", {"ok": {"type": "boolean", "description": "늘 true(실패는 오류로 온다)"}}, ("ok",))
+_UPDATED = _obj_out("UpdatedBlock", "고친 결과", {
+    "ok": {"type": "boolean", "description": "늘 true(실패는 오류로 온다)"},
+    "version": _f("integer", "고친 뒤 문서 판 번호"),
+}, ("ok", "version"))
+
+_VALIDATION = _obj_out("BlockValidation", "검증 결과", {
+    "valid": {"type": "boolean", "description": "스키마에 맞으면 true"},
+    "errors": {"type": "array", "description": "어긋난 곳(맞으면 빈 목록)", "items": {
+        "type": "object", "additionalProperties": True, "properties": {
+            "path": {"type": "string", "description": "어긋난 키의 JSON 경로"},
+            "message": {"type": "string", "description": "무엇이 틀렸나"},
+        }}},
+}, ("valid", "errors"))
+
+_IMPORTED = _obj_out("ImportedFile", "변환 결과", {
+    "slug": _f("string", "저장한 문서 slug(save=false 면 없다)"),
+    "title": _f("string", "문서 제목"),
+    "summary": _any("형식별 분배 수와 warnings(경고 목록)"),
+    "sections": _f("integer", "섹션 수"),
+    "message": _f("string", "분배 · 경고를 한 줄로"),
+}, ("title", "summary", "sections", "message"))
+
+_IMAGE = _obj_out("UploadedImage", "올린 이미지", {
+    "image_id": _f("string", "이미지 id — insert_image_block 의 image_id 로"),
+    "image_url": _f("string", "보기용 주소(있으면)"),
+    "deduped": _f("boolean", "같은 내용이 이미 있어 그 id 를 돌려줬으면 true"),
+}, ("image_id", "image_url", "deduped"))
+
+_PPTX_IMAGES = _obj_out("ExtractedImages", "pptx 안 그림을 올린 결과", {
+    "images": {"type": "array", "description": "올린 그림(zip 안 이름 차례)", "items": {
+        "type": "object", "additionalProperties": True, "properties": {
+            "image_id": _f("string", "이미지 id"),
+            "filename": _f("string", "ppt/media 안 파일 이름"),
+        }}},
+    "extracted": {"type": "integer", "description": "올린 수"},
+    "skipped": {"type": "integer", "description": "건너뛴 수(svg · 이미지 아님 · 빈 파일)"},
+}, ("images", "extracted", "skipped"))
+
+_EDGE_OUT = {"type": "object", "additionalProperties": True, "properties": {
+    "id": _f("string", "관계 id — delete_relationship 의 triple_id"),
+    "predicate": _f("string", "술어(이 문서 → 상대)"),
+    "object": _f("string", "상대 문서 slug"),
+    "source": _f("string", "누가 만들었나(manual · llm · wiki …)"),
+    "sentence": _f("string", "읽기 쉬운 한 문장"),
+}}
+_EDGE_IN = {"type": "object", "additionalProperties": True, "properties": {
+    "id": _f("string", "관계 id"),
+    "predicate": _f("string", "술어(상대 → 이 문서)"),
+    "inverse": _f("string", "이 문서 쪽에서 읽는 역방향 술어(있으면)"),
+    "subject": _f("string", "상대 문서 slug"),
+    "source": _f("string", "누가 만들었나"),
+    "sentence": _f("string", "읽기 쉬운 한 문장(역방향 포함)"),
+}}
+_RELATIONSHIPS = _obj_out("Relationships", "문서의 양방향 관계", {
+    "slug": {"type": "string", "description": "물은 문서"},
+    "outgoing": {"type": "array", "description": "이 문서가 주어인 관계", "items": _EDGE_OUT},
+    "incoming": {"type": "array", "description": "이 문서가 목적어인 관계", "items": _EDGE_IN},
+    "summary": {"type": "string", "description": "수 요약 한 줄"},
+}, ("slug", "outgoing", "incoming", "summary"))
+
+_TRIPLE = _obj_out("Triple", "만든 관계(API 그대로)", {
+    "id": _any("관계 id"),
+    "subject_slug": _any("주어 문서"),
+    "predicate": _any("술어"),
+    "object_slug": _any("목적어 문서"),
+    "inverse_predicate": _any("역방향 술어"),
+    "source": _any("manual"),
+})
+_DELETED = _obj_out("DeletedRelationship", "지운 관계", {
+    "id": {"type": "string", "description": "지운 관계 id"},
+    "deleted": {"type": "boolean", "description": "늘 true(실패는 오류로 온다)"},
+}, ("id", "deleted"))
+_EXTRACTED = _obj_out("ExtractedRelationships", "자동 추출 결과", {
+    "stored": _f("integer", "저장한 관계 수"),
+    "replaced": _f("integer", "갈아 끼운 예전 llm 관계 수"),
+    "extracted": {"type": "array", "description": "뽑은 관계", "items": {
+        "type": "object", "additionalProperties": True, "properties": {
+            "predicate": _f("string", "술어"),
+            "object": _f("string", "목적어 문서 slug"),
+            "inverse": _f("string", "역방향 술어"),
+        }}},
+}, ("stored", "replaced", "extracted"))
+_PREDICATES = _list_out("관계 유형 캐논", {
+    "key": _any("유형 key"),
+    "predicate": _any("술어(정방향)"),
+    "inverse": _any("역방향 술어"),
+    "symmetric": _any("대칭이면 true"),
+    "description": _any("언제 쓰나"),
+})
+_SUBGRAPH = _obj_out("Subgraph", "관계 서브그래프", {
+    "root": _any("시작 문서"),
+    "depth": _any("실제로 펼친 홉 수"),
+    "nodes": _any("닿은 문서 slug 목록"),
+    "edges": _any("관계 목록 — subject_slug · predicate · object_slug · hop …"),
+    "sentences": {"type": "array", "items": {"type": "string"}, "description": "홉마다 읽기 쉬운 한 문장"},
+    "summary": {"type": "string", "description": "수 요약 한 줄"},
+}, ("root", "depth", "nodes", "edges", "sentences", "summary"))
+
+_SEARCH_HITS = _list_out("검색 결과(점수 차례)", {
+    "slug": _any("문서 slug"),
+    "title": _any("제목"),
+    "snippet": _any("맞은 곳 앞뒤 글"),
+    "highlights": _any("맞은 낱말 표시"),
+    "updated_at": _any("마지막 고친 때"),
+    "tags": _any("태그"),
+    "author": _any("지은이"),
+})
+_KNOWLEDGE_HITS = _list_out("시스템 지식 조각", {
+    "id": _any("조각 id"),
+    "kind": _any("lat · guide · doc · archive"),
+    "area": _any("영역"),
+    "doc_path": _any("원문 경로"),
+    "heading": _any("절 제목"),
+    "snippet": _any("맞은 곳 앞뒤 글"),
+})
+_TERM = _obj_out("GlossaryTerm", "승인된 용어", {
+    "term": _any("용어"),
+    "definition": _any("승인된 정의"),
+    "domain": _any("분야"),
+    "term_en": _any("영문"),
+    "aliases": _any("별칭"),
+    "related_doc_count": _any("이 용어가 나오는 문서 수"),
+})
+_GLOSSARY = _obj_out("GlossaryPage", "용어 목록", {
+    "items": _any("용어 목록 — term · definition · domain …"),
+    "total": _any("조건에 맞는 전체 수(돌려준 수보다 클 수 있다)"),
+    "page": _any("쪽 번호(늘 1 — 이 도구는 첫 쪽만 돌려준다)"),
+    "size": _any("쪽 크기"),
+})
+_BACKLINKS = _list_out("이 문서를 가리키는 문서", {
+    "slug": _any("가리키는 문서 slug"),
+    "title": _any("제목"),
+    "sections_referenced": _any("가리키는 섹션 수"),
+    "anchor": _any("가리키는 자리"),
+})
+_EXPORTED = _obj_out("ExportedFile", "내보낸 파일", {
+    "path": _f("string", "저장한 경로 — http(게이트웨이) 모드는 저장하지 않아 null"),
+    "size": _f("integer", "바이트 수"),
+    "format": _f("string", "형식"),
+    "artifact_id": _f("string", "서버에 남은 내보내기 산출물 id"),
+    "download_url": _f("string", "받는 주소(MX 백서 화면과 같은 출처의 상대 경로)"),
+}, ("path", "size", "format", "artifact_id", "download_url"))
+
+_WIKI_INDEX = Annotated[str, Field(description="위키 목록 마크다운 — '## 갈래(key) — 수' 아래 '- [[slug|제목]] — 요약', 넘친 갈래는 '… 그 밖 N'")]
+_WIKI_FOUND = _obj_out("WikiSearch", "위키 검색 결과", {
+    "pages": _any("문서 — slug · title · kind · via(entity · search)"),
+    "entities": _any("물음에 든 엔티티 — id · name · type_key"),
+})
+_WIKI_PAGE = _obj_out("WikiPage", "위키 문서 한 장", {
+    "slug": {"type": "string", "description": "문서 slug"},
+    "title": _any("제목"),
+    "kind": _any("문서 갈래(엔티티 · 사례 · 문답 …)"),
+    "managed": _any("위키가 짓는 문서면 true"),
+    "audience": _any("보이기 범위"),
+    "entity": _any("이 문서의 엔티티(있으면)"),
+    "sections": {"type": "array", "description": "절(문서 차례)", "items": {
+        "type": "object", "additionalProperties": True, "properties": {
+            "title": _f("string", "절 제목"),
+            "blocks": {"type": "array", "description": "블록(컨테이너 안까지)", "items": {
+                "type": "object", "additionalProperties": True, "properties": {
+                    "id": _f("string", "블록 id — wiki_propose 의 block_id · wiki_fileback 근거로"),
+                    "type": _f("string", "블록 유형"),
+                    "text": _f("string", "문단 · 콜아웃은 본문(1,500자까지), 나머지는 한 줄 요지"),
+                    "truncated": {"type": "boolean", "description": "본문을 1,500자에서 잘랐으면 true(없으면 자르지 않음)"},
+                    "cites": _any("근거 — short(원천 짧은 id) · title · locator · quote"),
+                }}},
+        }}},
+}, ("slug", "sections"))
+_WIKI_SOURCE = _obj_out("WikiSource", "원천 한 건(API 그대로)", {
+    "id": _any("원천 id"),
+    "kind": _any("원천 종류"),
+    "payload": _any("본문"),
+})
+_WIKI_ENTITY = _obj_out("WikiEntity", "엔티티와 위키 관계", {
+    "entity": _any("엔티티 — 이름 · 별칭 · 유형 · 문서(pages) …, 못 찾으면 null"),
+    "relations": {"type": "array", "description": "위키 관계(깊이 1)", "items": {
+        "type": "object", "additionalProperties": True, "properties": {
+            "subject": _f("string", "주어 문서 slug"),
+            "predicate": _f("string", "술어"),
+            "predicate_key": _f("string", "술어 key"),
+            "object": _f("string", "목적어 문서 slug"),
+        }}},
+    "note": _f("string", "못 찾았을 때 까닭(그때만)"),
+}, ("entity", "relations"))
+_WIKI_GRAPH = _obj_out("WikiGraph", "위키 관계 이웃", {
+    "root": {"type": "string", "description": "시작 문서"},
+    "nodes": {"type": "array", "items": {"type": "string"}, "description": "닿은 문서 slug"},
+    "edges": {"type": "array", "description": "위키 관계", "items": {
+        "type": "object", "additionalProperties": True, "properties": {
+            "subject": _f("string", "주어 문서 slug"),
+            "predicate": _f("string", "술어"),
+            "predicate_key": _f("string", "술어 key"),
+            "object": _f("string", "목적어 문서 slug"),
+        }}},
+}, ("root", "nodes", "edges"))
+_WIKI_ANSWER = _obj_out("WikiAnswer", "위키의 답(API 그대로)", {
+    "answer": _any("답 — 근거마다 [n] 각주"),
+    "citations": _any("각주 — n · slug · title · section · block_id · sources (wiki_fileback 에 그대로)"),
+    "miss": _any("위키에 답이 없으면 true"),
+    "question_id": _any("답이 없을 때 남긴 질문 id"),
+    "pages": _any("읽은 문서"),
+    "scope": _any("읽은 근거 모두의 보이기 범위 — wiki_fileback 의 audience 로"),
+})
+_WIKI_LOG = Annotated[list[str], WithJsonSchema({"type": "array", "description": "최근 기록(새것 먼저)", "items": {
+    "type": "string", "description": "'[YYYY-MM-DD HH:MM] op | 제목'"}})]
+_WIKI_LINT = _obj_out("WikiLint", "열린 결함", {
+    "last_run": _any("마지막 점검 때"),
+    "by_rule": _any("규칙별 열린 결함 수"),
+    "total": _any("조건에 맞는 전체 수(돌려준 수보다 클 수 있다)"),
+    "findings": {"type": "array", "description": "결함(돌려준 만큼)", "items": {
+        "type": "object", "additionalProperties": True, "properties": {
+            "rule": _f("string", "규칙"),
+            "severity": _f("string", "심각도"),
+            "title": _f("string", "한 줄 설명"),
+            "status": _f("string", "상태"),
+            "docs": {"type": "array", "items": {"type": ["string", "null"]}, "description": "걸린 문서 slug"},
+            "question_id": _f("string", "남긴 질문 id(있으면)"),
+        }}},
+}, ("last_run", "by_rule", "total", "findings"))
+_WIKI_QUESTIONS = _list_out("위키 질문", {
+    "id": _any("질문 id"),
+    "text": _any("물음"),
+    "status": _any("상태"),
+    "asked_count": _any("물은 수"),
+    "mine": _any("내가 물었으면 true"),
+})
+_WIKI_SOURCE_IN = _obj_out("SubmittedSource", "들인 원천(API 그대로)", {
+    "id": _any("원천 id"),
+    "short": _any("짧은 id(근거 표기에 쓰는 src_…)"),
+    "dedup": _any("같은 원천이 이미 있어 그것을 돌려줬으면 true"),
+    "doc_slug": _any("들여서 생긴 · 고친 문서"),
+    "ingest_state": _any("들이기 상태"),
+})
+_WIKI_FILED = _obj_out("FiledAnswer", "남긴 문답(API 그대로)", {
+    "id": _any("원천 id"),
+    "short": _any("짧은 id"),
+    "dedup": _any("같은 문답이 있어 그것을 돌려줬으면 true"),
+    "audience": _any("실제로 남긴 보이기 범위"),
+    "ingest_state": _any("들이기 상태"),
+})
+_WIKI_PROPOSAL = _obj_out("WikiProposal", "제안(API 그대로)", {
+    "id": _any("제안 id"),
+    "short": _any("짧은 id"),
+    "status": _any("검토 상태"),
+    "validation": _any("서버 검증 결과 — 근거 · 숫자 맞춤 등"),
+})
+_WIKI_QUESTION = _obj_out("WikiQuestion", "남긴 질문(API 그대로)", {
+    "id": _any("질문 id"),
+    "asked_count": _any("물은 수"),
+    "created": _any("새로 만들었으면 true(같은 물음이 있으면 false)"),
+    "audience": _any("보이기 범위"),
+})
+
+# ── 인자 꼴(여러 도구가 함께 쓰는 것) ──────────────────────────────────
+_Slug = Annotated[str, Field(description="문서 slug — list_documents · search_documents · wiki_search 결과의 slug 그대로(소문자 · 숫자 · 한글 · 하이픈)")]
+_SectionId = Annotated[str, Field(description="섹션 id — get_document_outline 의 sections[].id(하위 섹션도 같은 목록에 평탄하게 있다)")]
+_BlockId = Annotated[str, Field(description="블록 id — get_document_outline 의 sections[].blocks[].id. 탭 · 열 같은 컨테이너 안의 블록 id 는 get_section 으로 본다")]
+_AfterBlockId = Annotated[str | None, Field(description="이 블록 바로 뒤에 둔다 — 같은 섹션의 최상위 블록 id. 비우면(null) 섹션 맨 뒤")]
+_ImageFilename = Annotated[str, Field(description="파일 이름(경로 없이) — 저장 이름에 쓰이고 확장자가 형식을 정한다(png · jpg · jpeg · gif · webp — svg 는 서버가 저장하지 못한다)")]
+
+# packages/shared/schemas/document.json 의 Block.oneOf 차례. 키 구조는 스키마에 적기만 한다 — 실제 검증은 전송 전 로컬 schema
+# (schema_validate)가 블록 유형별로 한다.
+_BLOCK_TYPES = [
+    "paragraph", "heading-4", "list", "quote", "callout", "code", "math", "table", "kpi-cards", "chart", "gantt", "flow",
+    "org-chart", "iframe", "video", "image", "gallery", "file", "doc-link-card", "glossary-ref", "columns", "tabs",
+    "accordion", "data-source", "dashboard-embed", "calculator", "whiteboard", "form", "pdf", "quiz", "image-annotation",
+    "spreadsheet", "bibliography", "spacer", "figure-index", "pivot-table", "slicer", "timeline",
+]
+_BLOCK_TYPE_SCHEMA = {"type": "string", "enum": _BLOCK_TYPES, "description": "블록 유형 — 유형마다 필수 키가 다르다(query_rules)"}
+_BlockIn = Annotated[dict[str, Any], Field(
+    description=(
+        "넣을 블록 DocumentJSON — {type, …유형별 키}. 예: {\"type\": \"paragraph\", \"text\": \"본문 **굵게**\"} · "
+        "{\"type\": \"table\", \"headers\": [\"항목\", \"값\"], \"rows\": [[\"A\", \"1\"]]} · {\"type\": \"callout\", \"variant\": "
+        "\"info\", \"title\": \"안내\", \"text\": \"…\"}. id 는 비우면 새로 짓는다. 유형별 키는 query_rules 로 찾는다"),
+    json_schema_extra={"required": ["type"], "properties": {"type": _BLOCK_TYPE_SCHEMA,
+                                                            "id": {"type": "string", "description": "블록 id(ULID) — 비우면 새로"}}},
+)]
+# 위키 보이기 범위 토큰 — 꼴은 적기만 한다(서버가 앞뒤 공백을 지운 뒤 검사하고, 내 토큰 안인지 · 근거보다 넓지 않은지도 본다).
+_AUDIENCE_TOKEN = r"^(org|aff:[^\s,]{1,120}|plat:[a-z0-9][a-z0-9_.-]{0,63}|user:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+_AUDIENCE_ITEMS = {"items": {"type": "string", "pattern": _AUDIENCE_TOKEN}}
+_CITE_SCHEMA = {"type": "object", "required": ["sid"], "properties": {
+    "sid": {"type": "string", "description": "원천 짧은 id(src_…) — wiki_read 의 cites[].short"},
+    "loc": {"type": "object", "description": "원천 안 위치(예 {\"page\": 3} · {\"row\": 12})"},
+    "quote": {"type": "string", "description": "원천 글 그대로 인용(숫자는 원천 값 그대로)"},
+}}
+_NEW_BLOCK_SCHEMA = {"type": "object", "required": ["type"], "properties": {
+    "type": {"type": "string", "enum": ["paragraph", "list", "table", "callout"], "description": "위키 제안이 넣을 수 있는 블록 유형"},
+    "text": {"type": "string", "description": "paragraph · callout 본문"},
+    "items": {"type": "array", "items": {"type": "string"}, "description": "list 항목"},
+    "style": {"type": "string", "enum": ["bullet", "number"], "description": "list 꼴"},
+    "headers": {"type": "array", "items": {"type": "string"}, "description": "table 머리"},
+    "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}, "description": "table 줄"},
+    "caption": {"type": "string", "description": "table 캡션"},
+    "variant": {"type": "string", "enum": ["info", "warn", "tip", "danger"], "description": "callout 꼴"},
+    "title": {"type": "string", "description": "callout 제목"},
+}}
+_PROPOSE_OPS = {"maxItems": 80, "items": {"oneOf": [
+    {"type": "object", "required": ["op", "doc", "section", "block", "why"], "properties": {
+        "op": {"const": "block.insert"}, "doc": {"type": "string", "description": "위키 문서 slug"},
+        "section": {"type": "string", "description": "섹션 제목 또는 id"},
+        "after": {"type": ["string", "null"], "description": "이 블록 id 뒤에(비우면 섹션 맨 뒤)"},
+        "block": _NEW_BLOCK_SCHEMA, "cites": {"type": "array", "items": _CITE_SCHEMA}, "why": {"type": "string"}}},
+    {"type": "object", "required": ["op", "doc", "block_id", "block", "why"], "properties": {
+        "op": {"const": "block.update"}, "doc": {"type": "string"}, "block_id": {"type": "string"},
+        "block": _NEW_BLOCK_SCHEMA, "cites": {"type": "array", "items": _CITE_SCHEMA}, "why": {"type": "string"}}},
+    {"type": "object", "required": ["op", "doc", "block_id", "why"], "properties": {
+        "op": {"const": "block.delete"}, "doc": {"type": "string"}, "block_id": {"type": "string"}, "why": {"type": "string"}}},
+]}}
+_PROPOSE_RELATIONS = {"maxItems": 40, "items": {"type": "object", "required": ["subject", "predicate", "object", "why"], "properties": {
+    "subject": {"type": "string", "description": "주어 위키 문서 slug"},
+    "predicate": {"type": "string", "description": "위키 술어 key(part-of · caused-by · tested-by …)"},
+    "object": {"type": "string", "description": "목적어 위키 문서 slug"},
+    "cites": {"type": "array", "items": _CITE_SCHEMA},
+    "confidence": {"type": "number", "minimum": 0, "maximum": 1, "description": "확신(기본 0.8)"},
+    "why": {"type": "string", "description": "왜 이 관계인가"},
+}}}
+_ENVELOPE_SCHEMA = {"required": ["schema", "kind", "origin", "title", "captured_at", "audience", "sensitivity", "body"], "properties": {
+    "schema": {"const": "mxwp-source/1"},
+    "kind": {"type": "string", "enum": ["sim_result", "field_defect", "qa", "deliberation", "report", "card", "document",
+                                        "correction", "inquiry_answer", "note"], "description": "원천 종류 — body 꼴이 종류마다 다르다"},
+    "origin": {"type": "object", "required": ["system", "ref"], "properties": {
+        "system": {"type": "string", "enum": ["stepforge", "dynaforge", "stcx", "ste", "signalforge", "plm-defect", "hwax-risk",
+                                              "material-twin", "hwax-portal", "report-archive", "aidatahub", "mxwp", "human"]},
+        "ref": {"type": "string", "description": "그 시스템 안의 id(1 ~ 300자)"},
+        "rev": {"type": "string", "description": "판(60자까지)"},
+        "url": {"type": "string", "description": "'/' 로 시작하는 상대 주소"}}},
+    "title": {"type": "string", "description": "원천 제목(1 ~ 300자)"},
+    "captured_at": {"type": "string", "description": "생긴 때(시간대가 있는 ISO 8601)"},
+    "audience": {"type": "array", **_AUDIENCE_ITEMS, "description": "보이기 범위 토큰(내 토큰 안에서)"},
+    "sensitivity": {"type": "string", "enum": ["public", "internal", "restricted"]},
+    "body": {"type": "object", "description": "종류별 본문"},
+    "owner": {"type": "object", "description": "{email}"},
+    "subject_hints": {"type": "array", "description": "[{type, name, ext}] — 이 원천이 다루는 엔티티 힌트"},
+    "attachments": {"type": "array", "description": "[{name, mime, upload_id}]"},
+}}
+_WikiAudience = Annotated[list[str] | None, Field(
+    description="보이기 범위 토큰 — org(모두) · aff:<소속> · plat:<플랫폼 열쇠> · user:<uuid>(그리고로 묶인다). 비우면 기본값",
+    json_schema_extra={"anyOf": [{"type": "array", **_AUDIENCE_ITEMS}, {"type": "null"}]},
+)]
+
+_BlockPatch = Annotated[dict[str, Any], Field(
+    description=(
+        "바꿀 키만 — 지금 블록에 병합된다(예: {\"text\": \"고친 본문\"} · {\"caption\": \"새 캡션\"}). type 을 다른 유형으로 "
+        "바꾸려면 그 유형의 완전한 블록을 보낸다. id 는 무시된다(block_id 가 정한다)"),
+    json_schema_extra={"properties": {"type": _BLOCK_TYPE_SCHEMA}},
+)]
 
 # The FastMCP instance, stashed by build_server() so per-request helpers can
 # reach the active request context (http mode). None until build_server runs.
@@ -209,6 +655,7 @@ def _raise_block_errors(errors: list[dict[str, str]]) -> None:
 
 
 _HINT_LEN = 40
+_WIKI_TEXT_MAX = 1500  # wiki_read 가 싣는 문단 · 콜아웃 본문 — 넘으면 truncated 를 단다
 
 # 컨테이너 block 안의 중첩 blocks 위치: columns(list[list]), tabs[].blocks,
 # items[].blocks (accordion), cells[].blocks (sparse table).
@@ -434,12 +881,25 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="query_rules",
+        **_hints(read=True),
         description=(
-            "Search MXWhitePaper docx writing rules. Returns top-k chunks "
-            "(id, heading, score, text) for a natural-language query."
+            "MX 백서 문서 작성 규칙(DocumentJSON 블록 꼴 · 위젯 38종의 필수 키 · docx/pptx 가져오기 규칙)을 자연어로 검색해 "
+            "가까운 규칙 조각 k 개를 돌려준다. API 를 부르지 않고 이 서버에 실린 규칙 색인만 읽는다.\n\n"
+            "언제 쓰나 — insert_block · update_block 에 넣을 block JSON 을 짓기 전에 그 유형의 키를 확인할 때(예: '차트 블록 "
+            "series 꼴', '콜아웃 variant'), validate_block 이 낸 오류의 뜻을 찾을 때, 외부 LLM 이 가져오기용 docx 를 쓰는 법을 "
+            "찾을 때. 위키 본문 · 플랫폼 설계 지식을 찾는 것이 아니다 — 문서 내용은 search_documents, 설계 지식은 "
+            "search_knowledge 를 쓴다.\n\n"
+            "돌려주는 꼴 — [{id, heading, score, text}] 점수 높은 차례. 조각 전문과 메타데이터는 자원 rag://chunks/{id} 로 읽는다. "
+            "규칙 전체를 한 번에 읽으려면 prompt mxwp_system_prompt 를 쓴다."
         ),
     )
-    def query_rules(query: str, k: int = 5, backend: str = "bm25") -> list[dict[str, Any]]:
+    def query_rules(
+        query: Annotated[str, Field(description="찾을 규칙을 자연어로 — 한국어 · 영어 다 된다(예 '표 블록 headers rows', 'chart series')")],
+        k: Annotated[int, Field(description="돌려줄 조각 수(1 ~ 50, 기본 5)", json_schema_extra={"minimum": 1, "maximum": 50})] = 5,
+        backend: Annotated[Literal["bm25", "st", "openai"], Field(description=(
+            "검색 백엔드 — bm25(낱말 색인, 기본 · 늘 있음) · st(문장 임베딩) · openai(OpenAI 임베딩). st · openai 는 임베딩 "
+            "색인이 실린 배포에서만 되고, 없으면 색인 없음 오류를 낸다"))] = "bm25",
+    ) -> _RULE_HITS:
         r = _get_retriever(backend)
         hits = r.query(query, k=k)
         return [
@@ -487,12 +947,21 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="list_documents",
+        **_hints(read=True),
         description=(
-            "위키 문서 목록 조회. q 로 title/summary 부분 검색. "
-            "→ [{slug, title, part, updated_at}]"
+            "MX 백서(사내 기술 백서 위키)의 게시된 문서 목록을 최근 고친 차례로 돌려준다. q 를 주면 제목 · 요약에 그 글자가 든 "
+            "문서만 남긴다(부분 일치, 본문은 보지 않는다).\n\n"
+            "언제 쓰나 — 문서 slug 를 모를 때 제목으로 찾거나, 최근에 바뀐 문서를 훑을 때. 주제어로 본문까지 찾으려면 "
+            "search_documents(전문 검색), AI 위키 문서를 찾으려면 wiki_search 를 쓴다. 찾은 slug 는 get_document_outline 으로 "
+            "구조를 읽고 get_section · get_block 으로 본문을 읽는다.\n\n"
+            "돌려주는 꼴 — [{slug, title, part, updated_at}]. 내가 볼 수 있는 문서만, 초안(draft)은 빠진다. 한 번에 최대 limit "
+            "개(1 ~ 100)이고 다음 쪽은 없다 — limit 개가 다 차면 q 를 좁혀 다시 부른다."
         ),
     )
-    def list_documents(q: str = "", limit: int = 20) -> list[dict[str, Any]]:
+    def list_documents(
+        q: Annotated[str, Field(description="제목 · 요약에서 찾을 글자(부분 일치). 비우면 거르지 않는다")] = "",
+        limit: Annotated[int, Field(ge=1, le=100, description="돌려줄 최대 수(1 ~ 100, 기본 20)")] = 20,
+    ) -> _DOC_LIST:
         items = _make_client().list_documents(q=q, limit=limit)
         return [
             {
@@ -506,13 +975,18 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="get_document_outline",
+        **_hints(read=True),
         description=(
-            "문서 구조 지도 (토큰 절약용) — 섹션 트리를 평탄화해 각 block 의 "
-            "id/type/한 줄 hint 만 반환. 본문 편집 전 항상 먼저 호출. "
-            "→ {title, etag, sections:[{id, number, title, blocks:[{id,type,hint}]}]}"
+            "MX 백서 문서 한 장의 구조 지도를 돌려준다 — 섹션 트리를 문서 차례로 평탄하게 펴고, 섹션마다 최상위 블록의 id · "
+            "유형 · 한 줄 요지(40자)만 싣는다. 본문 전체를 싣지 않아 큰 문서도 가볍다.\n\n"
+            "언제 쓰나 — 문서를 읽거나 고치기 전에 늘 먼저 부른다. 여기서 얻은 section_id 를 get_section · insert_block · "
+            "move_block · insert_image_block 에, block_id 를 get_block · update_block · delete_block 에 넘긴다. 블록 전문이 "
+            "필요하면 get_block(블록 하나) 또는 get_section(섹션 하나)을 부른다. AI 위키 문서는 근거까지 싣는 wiki_read 가 낫다.\n\n"
+            "돌려주는 꼴 — {title, etag, sections:[{id, number, title, blocks:[{id, type, hint}]}]}. 탭 · 열 · 아코디언 같은 "
+            "컨테이너 블록 안의 블록은 목록에 없다(get_section 으로 본다). 볼 수 없는 문서 · 없는 slug 는 오류로 온다."
         ),
     )
-    def get_document_outline(slug: str) -> dict[str, Any]:
+    def get_document_outline(slug: _Slug) -> _OUTLINE:
         data, etag = _make_client().get_document(slug)
         content = data.get("content") or {}
         sections = []
@@ -533,13 +1007,18 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="get_section",
+        **_hints(read=True),
         description=(
-            "**문서 편집 앱**의 섹션 1개 블록 전체 JSON. 첫 인자는 문서 `slug` 다. "
-            "AIDataHub 레코드(record_id)의 섹션이 아니다 — 그건 `get_record_sections` 를 쓴다. "
-            "section_id 는 get_document_outline 에서 얻는다."
+            "MX 백서 문서의 섹션 한 개를 DocumentJSON 그대로 돌려준다 — 그 섹션의 모든 블록 JSON(컨테이너 블록 안의 블록까지)과 "
+            "하위 섹션. 첫 인자는 문서 slug 다. AI 데이터 허브 레코드(record_id)의 섹션이 아니다 — 그건 get_record_sections 다.\n\n"
+            "언제 쓰나 — 섹션 하나를 통째로 읽어 요약 · 인용하거나, 고칠 블록의 전문과 앞뒤 맥락을 함께 볼 때, 컨테이너 블록 "
+            "안의 블록 id 를 찾을 때. section_id 는 먼저 get_document_outline 으로 얻는다. 블록 하나만 필요하면 get_block 이 "
+            "더 가볍다.\n\n"
+            "돌려주는 꼴 — {id, title, level, blocks:[…], subsections?:[…]} — 블록 키는 유형마다 다르다(작성법은 query_rules). "
+            "섹션이 없으면 'section not found' 오류다. 큰 섹션은 결과가 길어진다 — 필요한 블록만이면 get_block 을 쓴다."
         ),
     )
-    def get_section(slug: str, section_id: str) -> dict[str, Any]:
+    def get_section(slug: _Slug, section_id: _SectionId) -> _SECTION:
         data, _etag = _make_client().get_document(slug)
         content = data.get("content") or {}
         for sec in _walk_sections(content.get("sections") or []):
@@ -549,9 +1028,17 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="get_block",
-        description="블록 1개의 전체 JSON. block_id 는 get_document_outline 에서.",
+        **_hints(read=True),
+        description=(
+            "MX 백서 문서의 블록 한 개를 DocumentJSON 그대로 돌려준다 — 문단 글 · 표의 headers/rows · 차트의 data/series · 이미지의 "
+            "imageId/caption 처럼 그 유형의 모든 키. 컨테이너 블록(탭 · 열 · 아코디언 · 표 칸) 안에 든 블록도 id 로 찾는다.\n\n"
+            "언제 쓰나 — get_document_outline 의 한 줄 요지로 모자라 블록 전문이 필요할 때, update_block 으로 고치기 전에 지금 "
+            "값을 볼 때. 섹션 전체가 필요하면 get_section 을 쓴다.\n\n"
+            "돌려주는 꼴 — {id, type, …유형별 키}. 키 뜻과 작성법은 query_rules 로 찾는다. 블록이 없으면 'block not found' "
+            "오류다(다른 사람이 지웠을 수 있다 — get_document_outline 을 다시 읽는다)."
+        ),
     )
-    def get_block(slug: str, block_id: str) -> dict[str, Any]:
+    def get_block(slug: _Slug, block_id: _BlockId) -> _BLOCK:
         data, _etag = _make_client().get_document(slug)
         content = data.get("content") or {}
         for sec in _walk_sections(content.get("sections") or []):
@@ -564,15 +1051,23 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="create_document",
+        **_hints(read=False),
         description=(
-            "새 위키 문서 생성 (빈 '개요' 섹션 1개 포함). slug 생략 시 title 로 "
-            "생성 (소문자/한글/하이픈). MXWP_API_TOKEN (write scope) 필수. "
-            "→ {slug, url}"
+            "MX 백서에 새 문서를 만든다 — 빈 '개요' 섹션 하나를 가진 초안(draft)이다. slug 를 비우면 제목으로 짓는다(소문자 · "
+            "숫자 · 한글 · 하이픈).\n\n"
+            "언제 쓰나 — 보고서 · 정리 문서를 새로 쓸 때 첫 단계. 만든 뒤 get_document_outline 으로 '개요' 섹션 id 를 얻어 "
+            "insert_block 으로 본문을 채우고, 그림은 insert_image_block, 파일로 받으려면 export_document 를 이어 부른다. AI 위키 "
+            "문서는 이 도구로 만들지 않는다 — 위키는 원천(wiki_submit_source)으로 짓는다.\n\n"
+            "돌려주는 꼴 — {slug, url}. 같은 slug 가 이미 있으면 오류다(다른 slug 로 다시). 쓰기 권한(write scope) 토큰이 "
+            "필요하다. 같은 인자로 다시 부르면 두 번째는 slug 충돌로 실패한다."
         ),
     )
     def create_document(
-        title: str, slug: str = "", part_slug: str = "", summary: str = ""
-    ) -> dict[str, Any]:
+        title: Annotated[str, Field(description="문서 제목(화면 · 목록에 보이는 이름)")],
+        slug: Annotated[str, Field(description="문서 slug(소문자 · 숫자 · 한글 · 하이픈, 100자까지). 비우면 제목으로 짓는다")] = "",
+        part_slug: Annotated[str, Field(description="문서를 넣을 파트 slug(MX 백서 화면의 파트 목록). 비우면 파트 없음")] = "",
+        summary: Annotated[str, Field(description="한두 문장 요약 — 목록 · 검색 결과에 보인다. 비워도 된다")] = "",
+    ) -> _CREATED_DOC:
         client = _make_client()
         _require_token(client)
         api = _api()
@@ -609,19 +1104,25 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="insert_block",
+        **_hints(read=False),
         description=(
-            "섹션에 block 삽입 (after_block_id 생략 시 맨 뒤). block 의 id 는 "
-            "생략 가능 (자동 ULID). 전송 전 로컬 schema 검증 — 실패 시 블록별 "
-            "에러를 보고 고쳐 재시도. block JSON 작성법은 query_rules 로 검색. "
-            "MXWP_API_TOKEN 필수. → {block_id}"
+            "MX 백서 문서의 한 섹션에 블록 하나를 넣는다 — 문단 · 표 · 차트 · 콜아웃 · 코드 등 38개 유형. after_block_id 를 "
+            "주면 그 뒤에, 비우면 섹션 맨 뒤에 둔다. 보내기 전에 블록을 문서 스키마로 검증해, 틀리면 API 를 부르지 않고 "
+            "키 경로별 오류를 돌려준다(고쳐 다시 부른다).\n\n"
+            "언제 쓰나 — 문서 본문을 쓸 때. section_id · after_block_id 는 get_document_outline 에서 얻는다. 블록 꼴은 "
+            "query_rules 로 찾고, 넣기 전에 validate_block 으로 미리 볼 수 있다. 그림은 insert_image_block, 있는 블록 고치기는 "
+            "update_block, 옮기기는 move_block 이다. AI 위키 문서에는 넣을 수 없다 — wiki_propose 로 제안한다.\n\n"
+            "돌려주는 꼴 — {block_id}. 문서 판(ETag)은 이 도구가 스스로 받아 보낸다. 그 사이 다른 사람이 문서를 고쳤으면 "
+            "'다시 읽고 재시도' 오류다 — 한 번 다시 부르면 된다. 같은 블록을 두 번 부르면 두 개가 들어간다. 쓰기 권한(write "
+            "scope) 토큰이 필요하다."
         ),
     )
     def insert_block(
-        slug: str,
-        section_id: str,
-        block: dict[str, Any],
-        after_block_id: str | None = None,
-    ) -> dict[str, Any]:
+        slug: _Slug,
+        section_id: _SectionId,
+        block: _BlockIn,
+        after_block_id: _AfterBlockId = None,
+    ) -> _BLOCK_ID:
         client = _make_client()
         _require_token(client)
         if isinstance(block, dict) and not block.get("id"):
@@ -637,13 +1138,19 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="update_block",
+        **_hints(read=False, destructive=True, idempotent=True),
         description=(
-            "block 수정 — 부분 키만 보내면 기존 block 에 병합 (서버 PATCH 와 동일 "
-            "계약). type 을 바꾸려면 완전한 block 을 보낼 것. 전송 전 병합 결과를 "
-            "로컬 schema 검증. MXWP_API_TOKEN 필수. → {ok, version}"
+            "MX 백서 문서의 블록 하나를 고친다 — 보낸 키만 지금 블록에 병합한다(예: text 만 보내면 글만 바뀐다). type 을 다른 "
+            "유형으로 바꾸려면 그 유형의 완전한 블록을 보낸다. 병합한 결과를 보내기 전에 문서 스키마로 검증해, 틀리면 API 를 "
+            "부르지 않고 키 경로별 오류를 돌려준다.\n\n"
+            "언제 쓰나 — 문단 글 · 표 값 · 캡션 · 차트 데이터를 바꿀 때. block_id 는 get_document_outline, 지금 값은 get_block "
+            "으로 본다. 새 블록은 insert_block, 지우기는 delete_block, 자리 옮기기는 move_block 이다. AI 위키 문서는 고칠 수 "
+            "없다 — wiki_propose 로 제안한다.\n\n"
+            "돌려주는 꼴 — {ok, version}(고친 뒤 문서 판). 예전 값은 덮인다(문서 판 기록으로만 되돌린다). 문서 판(ETag)은 "
+            "스스로 받아 보내고, 그 사이 다른 사람이 고쳤으면 '다시 읽고 재시도' 오류다. 쓰기 권한(write scope) 토큰이 필요하다."
         ),
     )
-    def update_block(slug: str, block_id: str, block: dict[str, Any]) -> dict[str, Any]:
+    def update_block(slug: _Slug, block_id: _BlockId, block: _BlockPatch) -> _UPDATED:
         client = _make_client()
         _require_token(client)
         doc, etag = client.get_document(slug)
@@ -676,9 +1183,18 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="delete_block",
-        description="block 삭제. MXWP_API_TOKEN 필수. → {ok}",
+        **_hints(read=False, destructive=True, idempotent=True),
+        description=(
+            "MX 백서 문서에서 블록 하나를 지운다. 컨테이너 블록(탭 · 열 · 아코디언)을 지우면 그 안의 블록도 함께 사라진다.\n\n"
+            "언제 쓰나 — 잘못 넣은 블록 · 더는 필요 없는 블록을 걷어 낼 때. block_id 는 get_document_outline 으로 얻고, 지우기 "
+            "전에 get_block 으로 맞는 블록인지 본다. 내용만 바꾸려면 update_block, 다른 섹션으로 보내려면 move_block 을 쓴다 — "
+            "지우고 다시 넣지 않는다(블록 id 가 바뀌어 링크 · 근거가 끊긴다). AI 위키 문서의 블록은 wiki_propose 의 "
+            "block.delete 로 제안한다.\n\n"
+            "돌려주는 꼴 — {ok}. 되돌리기는 문서 판 기록으로만 된다. 이미 없는 블록이면 오류다. 문서 판(ETag)은 스스로 받아 "
+            "보내고, 그 사이 다른 사람이 고쳤으면 '다시 읽고 재시도' 오류다. 쓰기 권한(write scope) 토큰이 필요하다."
+        ),
     )
-    def delete_block(slug: str, block_id: str) -> dict[str, Any]:
+    def delete_block(slug: _Slug, block_id: _BlockId) -> _OK:
         client = _make_client()
         _require_token(client)
         _data, etag = client.get_document(slug)
@@ -687,17 +1203,23 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="move_block",
+        **_hints(read=False, idempotent=True),
         description=(
-            "block 을 다른 (또는 같은) 섹션으로 이동. after_block_id 생략 시 "
-            "맨 뒤. MXWP_API_TOKEN 필수. → {ok}"
+            "MX 백서 문서의 블록 하나를 같은 섹션 안의 다른 자리나 다른 섹션으로 옮긴다. 블록 id 와 내용은 그대로라 링크 · "
+            "근거가 끊기지 않는다. after_block_id 를 주면 그 블록 뒤에, 비우면 대상 섹션 맨 뒤에 둔다.\n\n"
+            "언제 쓰나 — 문서 차례를 다시 짤 때, 잘못된 섹션에 넣은 블록을 옮길 때. block_id 와 섹션 id 는 "
+            "get_document_outline 에서 얻는다. 지우고 다시 넣지(delete_block → insert_block) 말고 이것을 쓴다. 내용을 바꾸려면 "
+            "update_block 이다.\n\n"
+            "돌려주는 꼴 — {ok}. 같은 자리로 다시 옮기면 바뀌는 것이 없다. 문서 판(ETag)은 스스로 받아 보내고, 그 사이 다른 "
+            "사람이 고쳤으면 '다시 읽고 재시도' 오류다. 쓰기 권한(write scope) 토큰이 필요하다."
         ),
     )
     def move_block(
-        slug: str,
-        block_id: str,
-        target_section_id: str,
-        after_block_id: str | None = None,
-    ) -> dict[str, Any]:
+        slug: _Slug,
+        block_id: _BlockId,
+        target_section_id: Annotated[str, Field(description="옮겨 갈 섹션 id — get_document_outline 의 sections[].id(같은 섹션이어도 된다)")],
+        after_block_id: _AfterBlockId = None,
+    ) -> _OK:
         client = _make_client()
         _require_token(client)
         _data, etag = client.get_document(slug)
@@ -708,12 +1230,18 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="validate_block",
+        **_hints(read=True),
         description=(
-            "block JSON 로컬 검증 (API 호출 없음) — insert/update 전에 미리 "
-            "확인할 때 사용. → {valid, errors:[{path,message}]}"
+            "블록 JSON 하나를 MX 백서 문서 스키마로 검증만 한다 — API 를 부르지 않고 아무것도 저장하지 않는다. insert_block 과 "
+            "같은 조건(id 를 비우면 새로 지은 셈 치고)으로 본다.\n\n"
+            "언제 쓰나 — 차트 · 피벗 · 폼처럼 키가 많은 블록을 insert_block · update_block 으로 보내기 전에 미리 맞춰 볼 때, "
+            "여러 블록을 차례로 다듬을 때. 오류의 뜻이나 그 유형의 올바른 꼴은 query_rules 로 찾는다. insert_block 도 보내기 "
+            "전에 같은 검증을 하므로 한 번에 넣을 블록이면 바로 insert_block 을 불러도 된다.\n\n"
+            "돌려주는 꼴 — {valid, errors:[{path, message}]}. path 는 틀린 키의 JSON 경로(예 '/data/series/0/values'), message "
+            "는 무엇이 틀렸나. 맞으면 errors 는 빈 목록이다."
         ),
     )
-    def validate_block(block: dict[str, Any]) -> dict[str, Any]:
+    def validate_block(block: _BlockIn) -> _VALIDATION:
         # insert_block 이 id 를 자동 생성하므로, 없으면 같은 조건으로 검증.
         if isinstance(block, dict) and not block.get("id"):
             block = {**block, "id": _api().new_ulid()}
@@ -724,15 +1252,22 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @local_tool(
         name="import_file",
+        **_hints(read=False),
         description=(
-            "로컬 파일 (docx/pptx/xlsx/pdf) 을 위젯 포함 DocumentJSON 으로 변환. "
-            "kind='auto' 면 확장자로 판정. save=True (기본) 면 변환 결과를 위키 "
-            "문서로 저장해 slug 반환 ('파일 주면 백서 생성'). save=False 면 저장 "
-            "없이 구조 요약만 반환. message 로 분배/경고 결과 설명. "
-            "MXWP_API_TOKEN 필수. → {slug?, title, summary, sections, message}"
+            "이 PC 의 docx · pptx · xlsx · pdf 파일을 MX 백서 문서(위젯 포함 DocumentJSON)로 바꾼다. save=true(기본)면 바꾼 "
+            "결과를 새 문서로 저장해 slug 를 돌려주고, save=false 면 저장하지 않고 구조 요약만 돌려준다.\n\n"
+            "언제 쓰나 — 사용자가 'Word 파일을 백서로 만들어 줘'처럼 파일을 줄 때. 표 · 차트 · 콜아웃 같은 위젯 표시는 가져오기 "
+            "규칙대로 블록이 된다(규칙은 query_rules). 그림만 뽑으려면 extract_pptx_images, 이미지 한 장은 upload_image, 빈 "
+            "문서부터 쓰려면 create_document 다.\n\n"
+            "돌려주는 꼴 — {slug?, title, summary, sections, message}. summary 는 형식별 분배 수와 warnings, message 는 그것을 "
+            "한 줄로 — 사용자에게 그대로 알린다. 저장하면 매번 새 문서가 생긴다. 쓰기 권한(write scope) 토큰이 필요하다."
         ),
     )
-    def import_file(path: str, kind: str = "auto", save: bool = True) -> dict[str, Any]:
+    def import_file(
+        path: Annotated[str, Field(description="이 PC 의 파일 경로(절대 경로 권장)")],
+        kind: Annotated[Literal["auto", "docx", "pptx", "xlsx", "pdf"], Field(description="파일 형식 — auto(기본)면 확장자로 정한다")] = "auto",
+        save: Annotated[bool, Field(description="true(기본)면 새 문서로 저장, false 면 저장 없이 구조 요약만")] = True,
+    ) -> _IMPORTED:
         client = _make_client()
         _require_token(client)
         resolved_kind, content_type = _resolve_import_kind(path, kind)
@@ -759,14 +1294,20 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @local_tool(
         name="upload_image",
+        **_hints(read=False, idempotent=True),
         description=(
-            "로컬 이미지 (png/jpg/jpeg/gif/webp/svg) 를 MinIO 에 업로드 → image_id. "
-            "동일 내용이 이미 있으면 dedup (deduped=True). image_id 는 "
-            "insert_image_block 에 그대로 사용. MXWP_API_TOKEN 필수. "
-            "→ {image_id, image_url?, deduped}"
+            "이 PC 의 이미지 파일 하나(png · jpg · jpeg · gif · webp)를 MX 백서 이미지 저장소에 올리고 image_id 를 돌려준다. "
+            "바이트가 모델을 거치지 않아 크기 걱정이 없다(서버 상한까지). 같은 내용이 이미 있으면 새로 올리지 않고 그 id 를 "
+            "돌려준다.\n\n"
+            "언제 쓰나 — Claude Code 처럼 파일 경로를 읽을 수 있는 곳에서 그림을 문서에 넣을 때. 받은 image_id 를 "
+            "insert_image_block 에 넘겨야 문서에 보인다(올리기만 하면 어디에도 안 보인다). 웹 주소의 그림은 "
+            "upload_image_from_url, 경로를 못 주는 클라이언트의 작은 그림은 upload_image_base64, pptx 안의 그림들은 "
+            "extract_pptx_images 다.\n\n"
+            "돌려주는 꼴 — {image_id, image_url?, deduped}. 저장은 WebP 로 다시 굽고 위치 정보(EXIF)를 지운다. svg 는 저장하지 "
+            "못한다(PNG 로 바꿔 올린다). 쓰기 권한(write scope) 토큰이 필요하다."
         ),
     )
-    def upload_image(path: str) -> dict[str, Any]:
+    def upload_image(path: Annotated[str, Field(description="이 PC 의 이미지 파일 경로 — 확장자로 형식을 정한다")]) -> _IMAGE:
         client = _make_client()
         _require_token(client)
         p = Path(path)
@@ -779,32 +1320,41 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="upload_image_from_url",
+        **_hints(read=False, idempotent=True, world=True),
         description=(
-            "웹 URL 의 이미지를 서버가 직접 fetch 해 MinIO 에 저장 → image_id. "
-            "바이트가 모델을 안 거치므로 크기무제한. 공개 http/https URL 전용 — "
-            "사설/내부 주소는 서버가 차단. 로컬 파일은 upload_image_base64 "
-            "(≤256KB) 사용. 동일 내용은 dedup. image_id 는 "
-            "insert_image_block 에 그대로 사용. MXWP_API_TOKEN 필수. "
-            "→ {image_id, image_url?, deduped}"
+            "공개 웹 주소의 이미지를 MX 백서 서버가 직접 받아 이미지 저장소에 올리고 image_id 를 돌려준다. 바이트가 모델을 "
+            "거치지 않아 큰 그림도 된다(서버 상한 20MB). 같은 내용이 이미 있으면 그 id 를 돌려준다.\n\n"
+            "언제 쓰나 — 그림이 http · https 공개 주소에 있을 때 늘 이것이 첫 선택이다. 받은 image_id 를 insert_image_block 에 "
+            "넘겨야 문서에 보인다. 사내 · 사설 주소(10.x · 192.168.x · localhost …)는 서버가 막는다. 주소가 없는 이 PC 의 작은 "
+            "그림은 upload_image_base64 를 쓴다.\n\n"
+            "돌려주는 꼴 — {image_id, image_url?, deduped}. 저장은 WebP 로 다시 굽고 위치 정보(EXIF)를 지운다. 받기 실패 · "
+            "이미지 아님 · 상한 초과는 오류로 온다. 쓰기 권한(write scope) 토큰이 필요하다."
         ),
     )
-    def upload_image_from_url(url: str) -> dict[str, Any]:
+    def upload_image_from_url(
+        url: Annotated[str, Field(description="이미지의 공개 http · https 주소(사내 · 사설 주소는 막힌다)")],
+    ) -> _IMAGE:
         client = _make_client()
         _require_token(client)
         return client.upload_image_from_url(url)
 
     @mcp.tool(
         name="upload_image_base64",
+        **_hints(read=False, idempotent=True),
         description=(
-            "로컬 이미지를 base64 로 받아 MinIO 에 업로드 → image_id. Claude Desktop "
-            "처럼 로컬 경로를 못 읽는 클라이언트가 PC 의 작은 이미지를 올릴 때 사용 "
-            "(data_base64 = 로컬 이미지 파일 바이트의 base64). 작은 이미지 전용 "
-            "(≤256KB) — base64 가 모델 출력 토큰을 소모하므로 초과 시 거부하고 "
-            "upload_image_from_url 로 안내. 동일 내용은 dedup. MXWP_API_TOKEN 필수. "
-            "→ {image_id, image_url?, deduped}"
+            "작은 이미지 한 장을 base64 로 받아 MX 백서 이미지 저장소에 올리고 image_id 를 돌려준다. 256KB 넘는 이미지는 "
+            "거부한다 — base64 글자가 모델 출력 토큰을 그대로 쓰기 때문이다.\n\n"
+            "언제 쓰나 — Claude Desktop 처럼 파일 경로를 줄 수 없는 클라이언트가 사용자 PC 의 작은 그림(아이콘 · 작은 도표)을 "
+            "넣을 때만. 그림이 웹 공개 주소에 있으면 upload_image_from_url 이 낫다(크기 걱정 없음). 받은 image_id 를 "
+            "insert_image_block 에 넘겨야 문서에 보인다.\n\n"
+            "돌려주는 꼴 — {image_id, image_url?, deduped}. 같은 내용이 이미 있으면 그 id(deduped=true). 저장은 WebP 로 다시 "
+            "굽고 위치 정보(EXIF)를 지운다. 너무 크면 줄여 다시 올리라는 오류다. 쓰기 권한(write scope) 토큰이 필요하다."
         ),
     )
-    def upload_image_base64(filename: str, data_base64: str) -> dict[str, Any]:
+    def upload_image_base64(
+        filename: _ImageFilename,
+        data_base64: Annotated[str, Field(description="이미지 파일 바이트의 표준 base64(줄바꿈 · data: 머리 없이). 풀어서 256KB 까지")],
+    ) -> _IMAGE:
         client = _make_client()
         _require_token(client)
         try:
@@ -827,18 +1377,24 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @gateway_tool(
         name="upload_image_bytes",
+        **_hints(read=False, idempotent=True),
         description=(
-            "서버 쪽 호출자(HWAX 게이트웨이의 figure_to_doc)가 그림 바이트를 MinIO 에 올리는 도구 → image_id. "
-            "모델은 이 도구에 base64 를 직접 싣지 말고 figure_to_doc 을 쓰세요. data_base64 = 이미지 바이트의 base64, "
-            "mime = image/png · image/jpeg · image/gif · image/webp (svg 는 PNG 로 바꿔 올린다), sha256 = 바이트의 16진 "
-            "해시 — 맞지 않으면 API 를 부르지 않고 거부. 크기 상한은 API 의 IMAGE_MAX_BYTES(기본 20MB). 동일 내용은 dedup. "
-            "image_id 는 insert_image_block 에 그대로 사용. editor · write scope 토큰 필수. "
-            "→ {image_id, image_url?, deduped}"
+            "서버 쪽 호출자(HWAX 게이트웨이의 figure_to_doc)가 저장해 둔 그림 바이트를 MX 백서 이미지 저장소에 올리고 image_id "
+            "를 돌려준다. 모델은 이 도구에 base64 를 직접 싣지 않는다 — 다른 앱이 만든 그림을 문서에 넣으려면 figure_to_doc 을, "
+            "웹 주소의 그림은 upload_image_from_url 을 쓴다.\n\n"
+            "언제 쓰나 — 게이트웨이가 사람 명의로 그림을 옮길 때. 받은 image_id 는 insert_image_block 에 넘겨 섹션에 넣는다. "
+            "sha256 이 받은 바이트와 맞지 않거나 형식이 png · jpeg · gif · webp 밖이면 API 를 부르지 않고 거부한다(svg 는 "
+            "PNG 로 바꿔 올린다).\n\n"
+            "돌려주는 꼴 — {image_id, image_url?, deduped}. 같은 내용이 이미 있으면 올리지 않고 그 id(deduped=true). 크기 "
+            "상한은 서버 설정(기본 20MB). 저장은 WebP 로 다시 굽는다. 편집자(editor) 역할과 쓰기 권한(write scope)이 필요하다."
         ),
     )
     def upload_image_bytes(
-        filename: str, data_base64: str, mime: str, sha256: str
-    ) -> dict[str, Any]:
+        filename: Annotated[str, Field(description="저장 이름에 쓸 파일 이름(경로 없이, 예 fig_ab12.png) — 형식은 mime 이 정한다")],
+        data_base64: Annotated[str, Field(description="이미지 바이트의 표준 base64(줄바꿈 · data: 머리 없이)")],
+        mime: Annotated[str, Field(description="형식 — image/png · image/jpeg · image/gif · image/webp 중 하나(대소문자 무관). svg 는 받지 않는다")],
+        sha256: Annotated[str, Field(description="바이트의 SHA-256 16진 64자 — 받은 바이트와 다르면 거부한다")],
+    ) -> _IMAGE:
         client = _make_client()
         _require_token(client)
         mime_type = mime.strip().lower()
@@ -863,15 +1419,17 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @local_tool(
         name="extract_pptx_images",
+        **_hints(read=False, idempotent=True),
         description=(
-            "로컬 .pptx 를 zip 으로 열어 ppt/media/ 의 그림들을 각각 MinIO 에 업로드 "
-            "→ image_id 목록. 바이트가 모델을 안 거치고 직접 2-phase 업로드된다 "
-            "(base64 미사용). svg/비이미지는 skip. 각 image_id 를 insert_image_block "
-            "에 차례로 넣어 슬라이드 그림을 붙인다. MXWP_API_TOKEN 필수. "
-            "→ {images:[{image_id, filename}], extracted, skipped}"
+            "이 PC 의 pptx 파일을 열어 안에 든 그림(ppt/media)을 하나씩 MX 백서 이미지 저장소에 올리고 image_id 목록을 "
+            "돌려준다. 바이트가 모델을 거치지 않는다. svg · 이미지 아닌 파일 · 빈 파일은 건너뛴다.\n\n"
+            "언제 쓰나 — 발표 자료의 그림만 문서로 옮길 때. 돌려받은 image_id 를 차례로 insert_image_block 에 넘겨 섹션에 "
+            "붙인다. 슬라이드 글 · 표까지 통째로 문서로 바꾸려면 import_file, 그림 한 장은 upload_image 다.\n\n"
+            "돌려주는 꼴 — {images:[{image_id, filename}], extracted, skipped}. 같은 그림이 이미 있으면 새로 올리지 않고 그 id "
+            "를 준다(다시 불러도 늘지 않는다). 쓰기 권한(write scope) 토큰이 필요하다."
         ),
     )
-    def extract_pptx_images(path: str) -> dict[str, Any]:
+    def extract_pptx_images(path: Annotated[str, Field(description="이 PC 의 .pptx 파일 경로")]) -> _PPTX_IMAGES:
         client = _make_client()
         _require_token(client)
         p = Path(path)
@@ -903,20 +1461,26 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="insert_image_block",
+        **_hints(read=False),
         description=(
-            "upload_image_from_url · upload_image_base64 로 얻은 image_id 로 ImageBlock 을 섹션에 삽입. "
-            "after_block_id 생략 시 맨 뒤. 전송 전 로컬 schema 검증. "
-            "MXWP_API_TOKEN 필수. → {block_id}"
+            "이미 올린 이미지(image_id)를 MX 백서 문서의 한 섹션에 이미지 블록으로 넣는다. after_block_id 를 주면 그 뒤에, "
+            "비우면 섹션 맨 뒤에 둔다. 보내기 전에 블록을 문서 스키마로 검증한다.\n\n"
+            "언제 쓰나 — 이미지 올리기 도구(upload_image_from_url · upload_image_base64 등)로 image_id 를 받은 다음 단계. "
+            "section_id · after_block_id 는 get_document_outline 에서 얻는다. 여러 그림을 한 블록에 모으는 갤러리 · 주석 그림은 "
+            "insert_block 에 그 유형의 블록을 짓는다.\n\n"
+            "돌려주는 꼴 — {block_id}. 문서 판(ETag)은 스스로 받아 보낸다. 그 사이 다른 사람이 문서를 고쳤으면 '다시 읽고 "
+            "재시도' 오류다 — 한 번 다시 부르면 된다. 같은 인자로 두 번 부르면 같은 그림 블록이 둘 생긴다. 쓰기 권한(write "
+            "scope) 토큰이 필요하다."
         ),
     )
     def insert_image_block(
-        slug: str,
-        section_id: str,
-        image_id: str,
-        alt: str = "",
-        caption: str = "",
-        after_block_id: str | None = None,
-    ) -> dict[str, Any]:
+        slug: _Slug,
+        section_id: _SectionId,
+        image_id: Annotated[str, Field(description="이미지 올리기 도구가 돌려준 image_id")],
+        alt: Annotated[str, Field(max_length=200, description="대체 글(화면 낭독 · 이미지가 안 뜰 때) — 200자까지. 비워도 된다")] = "",
+        caption: Annotated[str, Field(max_length=500, description="그림 아래 캡션 — 500자까지. 비우면 캡션 없음")] = "",
+        after_block_id: _AfterBlockId = None,
+    ) -> _BLOCK_ID:
         client = _make_client()
         _require_token(client)
         block: dict[str, Any] = {
@@ -942,15 +1506,19 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="get_relationships",
+        **_hints(read=True),
         description=(
-            "문서의 의미 관계(양방향 typed 엣지)를 읽는다. 단순 링크가 아니라 "
-            "'왜 연결됐는지'(predicate) 가 붙은 관계다. 문서를 깊이 이해할 때 "
-            "get_document_outline(본문 구조)과 함께 호출하면 문맥이 풍부해진다. → "
-            "{slug, outgoing:[{id,predicate,object,source,sentence}], "
-            "incoming:[{id,predicate,inverse,subject,source,sentence}], summary}"
+            "MX 백서 문서 한 장의 의미 관계를 양방향으로 읽는다 — 이 문서가 주어인 관계(outgoing)와 목적어인 관계(incoming). "
+            "단순 링크가 아니라 '전제로 한다 · 인용한다 · 의 일부다'처럼 왜 이어졌는지(술어)가 붙어 있고, 관계마다 읽기 쉬운 "
+            "한 문장이 있다.\n\n"
+            "언제 쓰나 — 문서를 깊이 이해하거나 보고서 근거를 넓힐 때 get_document_outline(본문 구조)과 함께 부른다. 두 홉 "
+            "넘게 이웃을 펼치려면 get_related_subgraph, 이 문서를 링크로 가리키는 문서는 get_backlinks, 관계 만들기 · 지우기는 "
+            "create_relationship · delete_relationship 이다. AI 위키 문서의 위키 관계는 wiki_graph 가 더 알맞다.\n\n"
+            "돌려주는 꼴 — {slug, outgoing:[{id, predicate, object, source, sentence}], incoming:[{id, predicate, inverse, "
+            "subject, source, sentence}], summary}. source 는 누가 만들었나(manual · llm · wiki). 관계가 없으면 빈 목록이다."
         ),
     )
-    def get_relationships(slug: str) -> dict[str, Any]:
+    def get_relationships(slug: _Slug) -> _RELATIONSHIPS:
         client = _make_client()
         outgoing = [
             {
@@ -988,21 +1556,26 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="create_relationship",
+        **_hints(read=False),
         description=(
-            "문서 사이에 의미 관계(typed 엣지)를 만든다: subject --predicate--> object. "
-            "predicate 는 list_relationship_types 의 캐논에서 고르면 inverse 가 자동 "
-            "채워지고 그래프가 일관돼진다(자유텍스트도 허용). inverse_predicate 를 직접 "
-            "주면 그 값이 우선(object 쪽에서 읽는 역방향, 예: '에 인용된다'). slug 는 "
-            "실재 문서여야 의미 있다(FK 강제는 안 함). → {id, subject_slug, predicate, "
-            "object_slug, inverse_predicate, source}"
+            "MX 백서 문서 두 장 사이에 의미 관계 하나를 만든다 — subject --predicate--> object. 술어를 관계 유형 캐논의 글자 "
+            "그대로 쓰면 역방향 술어가 저절로 채워져 그래프가 일관된다(자유 글도 받는다).\n\n"
+            "언제 쓰나 — 문서를 읽고 '이 문서가 저 문서를 전제로 한다'처럼 이어짐을 저술할 때. 술어는 먼저 "
+            "list_relationship_types 에서 고른다. 지금 관계는 get_relationships 로 보고, 본문에서 한꺼번에 뽑으려면 "
+            "extract_relationships, 지우기는 delete_relationship 이다. AI 위키의 관계는 wiki_propose 의 relations 로 제안한다.\n\n"
+            "돌려주는 꼴 — {id, subject_slug, predicate, object_slug, inverse_predicate, source}(source 는 manual). 같은 세 짝이 "
+            "이미 있으면 '이미 같은 관계' 오류다(역방향만 바꾸려면 지우고 다시). slug 가 실제 문서인지는 서버가 확인하지 않으니 "
+            "list_documents · search_documents 로 찾은 slug 를 쓴다. 쓰기 권한(write scope) 토큰이 필요하다."
         ),
     )
     def create_relationship(
-        subject_slug: str,
-        predicate: str,
-        object_slug: str,
-        inverse_predicate: str = "",
-    ) -> dict[str, Any]:
+        subject_slug: Annotated[str, Field(description="주어 문서 slug(관계를 거는 쪽)")],
+        predicate: Annotated[str, Field(min_length=1, max_length=200, description=(
+            "술어 — 캐논 글자 그대로면 역방향이 저절로: 전제로 한다 · 인용한다 · 의 일부다 · 의 한 종류다 · 대체한다 · "
+            "의존한다 · 에서 파생된다 · 의 예시다 · 와 관련있다 · 와 대비된다(list_relationship_types). 자유 글은 200자까지"))],
+        object_slug: Annotated[str, Field(description="목적어 문서 slug(관계를 받는 쪽)")],
+        inverse_predicate: Annotated[str, Field(description="목적어 쪽에서 읽는 역방향 술어(예 '에 인용된다'). 비우면 캐논에서 채운다 — 주면 그 값이 앞선다")] = "",
+    ) -> _TRIPLE:
         client = _make_client()
         _require_token(client)
         try:
@@ -1022,12 +1595,20 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="delete_relationship",
+        **_hints(read=False, destructive=True, idempotent=True),
         description=(
-            "관계(triple) 1개를 삭제한다. triple_id 는 get_relationships 결과의 id. "
-            "본인이 만든 manual 관계 또는 admin 만 삭제 가능(서버가 강제). → {id, deleted}"
+            "MX 백서 문서 사이의 의미 관계 하나를 지운다. 내가 만든 manual 관계만 지울 수 있다(관리자는 모두) — 서버가 "
+            "막는다.\n\n"
+            "언제 쓰나 — 잘못 만든 관계를 걷어 내거나, 역방향 술어를 바꾸려고 지우고 다시 만들 때. triple_id 는 "
+            "get_relationships 결과의 outgoing · incoming 의 id 다. 자동 추출(llm) 관계를 갈아 끼우려면 지우지 말고 "
+            "extract_relationships 를 다시 부른다(사람이 만든 관계는 남긴다). 새 관계는 create_relationship 이다.\n\n"
+            "돌려주는 꼴 — {id, deleted}. 관계 하나는 양쪽 문서에서 같은 id 라 한 번 지우면 양쪽에서 사라진다. 되돌리기는 없다 — "
+            "다시 만들어야 한다. 이미 없는 id · 남이 만든 관계는 오류다. 쓰기 권한(write scope) 토큰이 필요하다."
         ),
     )
-    def delete_relationship(triple_id: str) -> dict[str, Any]:
+    def delete_relationship(
+        triple_id: Annotated[str, Field(description="지울 관계 id — get_relationships 결과의 id")],
+    ) -> _DELETED:
         client = _make_client()
         _require_token(client)
         client.delete_triple(triple_id)
@@ -1035,13 +1616,18 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="extract_relationships",
+        **_hints(read=False, destructive=True),
         description=(
-            "문서 본문에서 관계를 자동 추출해 저장한다(LLM provider 있으면 실추출, "
-            "없으면 mock). 기존 source='llm' 관계를 교체하고 사람이 만든 manual 관계는 "
-            "보존한다. → {stored, replaced, extracted:[{predicate, object, inverse}]}"
+            "MX 백서 문서 한 장의 본문을 서버 LLM 이 읽어 다른 문서와의 의미 관계를 뽑아 저장한다. 그 문서의 예전 자동 추출"
+            "(source=llm) 관계를 모두 지우고 새로 뽑은 것으로 갈아 끼운다 — 사람이 만든 manual 관계는 그대로 둔다. 서버에 LLM "
+            "이 없으면 흉내(mock) 추출이 돈다.\n\n"
+            "언제 쓰나 — 새 문서 · 크게 고친 문서의 관계를 한꺼번에 채울 때. 하나씩 정확히 저술하려면 create_relationship, "
+            "결과 확인은 get_relationships 다. 시간이 걸리고(LLM 호출) 부를 때마다 결과가 달라질 수 있다.\n\n"
+            "돌려주는 꼴 — {stored, replaced, extracted:[{predicate, object, inverse}]} — 저장한 수 · 갈아 끼운 예전 수 · 뽑은 "
+            "관계. 편집자(editor) 역할과 쓰기 권한(write scope)이 필요하다."
         ),
     )
-    def extract_relationships(slug: str) -> dict[str, Any]:
+    def extract_relationships(slug: _Slug) -> _EXTRACTED:
         client = _make_client()
         _require_token(client)
         data = client.extract_triples(slug)
@@ -1060,25 +1646,36 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="list_relationship_types",
+        **_hints(read=True),
         description=(
-            "정제된 관계 유형 캐논 목록. create_relationship 의 predicate 를 여기서 "
-            "고르면 그래프가 일관되고 inverse_predicate 가 자동 채워진다. → "
-            "[{key, predicate, inverse, symmetric, description}]"
+            "MX 백서 문서 관계의 유형 캐논(정해 둔 술어 목록)을 돌려준다 — 유형마다 정방향 술어 · 역방향 술어 · 대칭인지 · "
+            "언제 쓰는지. 인자가 없다.\n\n"
+            "언제 쓰나 — create_relationship 을 부르기 전에 술어를 고를 때. 여기 있는 predicate 글자를 그대로 쓰면 역방향 "
+            "술어가 저절로 채워지고 그래프가 일관된다. 자유 글 술어도 만들 수는 있지만 역방향이 비어 그래프를 거꾸로 읽을 수 "
+            "없다. AI 위키의 술어(part-of · caused-by …)는 이 목록이 아니다 — wiki_graph 의 predicates 설명을 본다.\n\n"
+            "돌려주는 꼴 — [{key, predicate, inverse, symmetric, description}]. 목록은 짧다(열 개 남짓) — 한 번 읽어 두고 "
+            "다시 부르지 않아도 된다."
         ),
     )
-    def list_relationship_types() -> list[dict[str, Any]]:
+    def list_relationship_types() -> _PREDICATES:
         return _make_client().list_predicate_types()
 
     @mcp.tool(
         name="get_related_subgraph",
+        **_hints(read=True),
         description=(
-            "문서의 '지식 이웃'을 depth 홉까지 확장한 관계 서브그래프 — 직접 연결을 "
-            "넘어 문서가 속한 클러스터를 한 번에 파악한다(get_relationships 의 다중홉 판). "
-            "depth 1~4(기본 2). → {root, depth, nodes:[slug], edges:[{...,hop}], "
-            "sentences:[LLM-legible], summary}"
+            "MX 백서 문서 한 장에서 의미 관계를 depth 홉까지 따라가 이웃 문서와 관계를 한 번에 돌려준다 — 직접 연결을 넘어 그 "
+            "문서가 속한 묶음(클러스터)을 본다. 관계마다 몇 홉째인지와 읽기 쉬운 한 문장이 붙는다.\n\n"
+            "언제 쓰나 — 주제의 영향 범위 · 선행 지식을 넓게 훑을 때, 보고서의 관련 문서 목록을 모을 때. 직접 이웃만이면 "
+            "get_relationships(양방향 · 술어 역방향 포함)가 가볍다. AI 위키 관계만 보려면 wiki_graph 다.\n\n"
+            "돌려주는 꼴 — {root, depth, nodes:[slug], edges:[{subject_slug, predicate, object_slug, hop, …}], sentences, "
+            "summary}. 닿는 문서는 서버가 200개에서 끊는다 — 큰 묶음은 depth 를 줄인다. depth 가 클수록 결과가 빠르게 커진다."
         ),
     )
-    def get_related_subgraph(slug: str, depth: int = 2) -> dict[str, Any]:
+    def get_related_subgraph(
+        slug: _Slug,
+        depth: Annotated[int, Field(ge=1, le=4, description="펼칠 홉 수(1 ~ 4, 기본 2)")] = 2,
+    ) -> _SUBGRAPH:
         client = _make_client()
         data = client.get_subgraph(slug, depth)
         edges = data.get("edges") or []
@@ -1102,73 +1699,127 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @mcp.tool(
         name="search_documents",
+        **_hints(read=True),
         description=(
-            "위키 문서를 전문(full-text) 검색한다. 주제어로 관련 문서를 찾는 1차 진입점 "
-            "— 결과 slug 를 get_document_outline / get_relationships 로 이어 읽는다. "
-            "→ [{slug, title, snippet, highlights, updated_at, tags, author}]"
+            "MX 백서 문서를 본문까지 전문 검색한다(오타 · 형태 변화에 너그러운 색인). 파트 · 태그 · 지은이로 거를 수 있다. 주제어로 "
+            "관련 문서를 찾는 첫 입구다.\n\n"
+            "언제 쓰나 — '배터리 스웰링 해석 문서 찾아 줘'처럼 주제로 문서를 찾을 때, 보고서 근거를 모을 때. 결과 slug 는 "
+            "get_document_outline · get_section 으로 읽고 get_relationships 로 이어진 문서를 넓힌다. 제목만 알면 "
+            "list_documents, AI 위키 문서는 wiki_search, 플랫폼 · 설계 지식(코드 지도 · 가이드)은 search_knowledge, 용어 정의는 "
+            "get_glossary_term 이다.\n\n"
+            "돌려주는 꼴 — [{slug, title, snippet, highlights, updated_at, tags, author}] 관련도 차례. 내가 볼 수 있는 문서만. "
+            "한 번에 최대 limit 개(1 ~ 100)이고 다음 쪽은 없다 — 다 차면 낱말 · 거르개를 좁혀 다시 부른다."
         ),
     )
     def search_documents(
-        q: str, limit: int = 20, part: str = "", tag: str = "", author: str = "",
-    ) -> list[dict[str, Any]]:
+        q: Annotated[str, Field(description="찾을 낱말 · 구절(한국어 · 영어)")],
+        limit: Annotated[int, Field(ge=1, le=100, description="돌려줄 최대 수(1 ~ 100, 기본 20)")] = 20,
+        part: Annotated[str, Field(description="파트 slug 로 거른다(MX 백서 화면의 파트). 비우면 모두")] = "",
+        tag: Annotated[str, Field(description="태그 하나로 거른다. 비우면 모두")] = "",
+        author: Annotated[str, Field(description="지은이(문서 주인 이메일)로 거른다. 비우면 모두")] = "",
+    ) -> _SEARCH_HITS:
         return _make_client().search_documents(
             q, limit=limit, part=part or None, tag=tag or None, author=author or None,
         )
 
     @mcp.tool(
         name="search_knowledge",
+        **_hints(read=True),
         description=(
-            "시스템 지식(docs/lat 코드지도 · 가이드 · archive)을 검색한다. 위키 본문이 "
-            "아니라 플랫폼/설계 지식이 필요할 때. kind: lat|guide|doc|archive(선택). "
-            "→ [{id, kind, area, doc_path, heading, snippet}]"
+            "MX 백서 플랫폼 자체의 시스템 지식을 검색한다 — 코드 지도(lat), 사용 · 운영 가이드, 설계 문서, 지난 작업 기록"
+            "(archive). 위키에 사람들이 쓴 기술 문서가 아니라 'MX 백서가 어떻게 동작하나'에 대한 지식이다.\n\n"
+            "언제 쓰나 — MX 백서의 기능 · API · 가져오기 규칙 · 배포 방식을 물을 때, 위젯이 어떻게 그려지는지 같은 플랫폼 "
+            "질문에. 부품 · 해석 · 불량 같은 기술 내용은 search_documents(위키 문서)나 wiki_search(AI 위키)이고, 블록 작성 "
+            "규칙은 query_rules 가 더 정확하다.\n\n"
+            "돌려주는 꼴 — [{id, kind, area, doc_path, heading, snippet}] 관련도 차례. kind 로 갈래를 고른다. 한 번에 최대 "
+            "limit 개(1 ~ 100)이고 다음 쪽은 없다."
         ),
     )
-    def search_knowledge(q: str, kind: str = "", limit: int = 20) -> list[dict[str, Any]]:
+    def search_knowledge(
+        q: Annotated[str, Field(description="찾을 낱말 · 물음")],
+        kind: Annotated[Literal["", "lat", "guide", "doc", "archive"], Field(description=(
+            "갈래 — lat(코드 지도) · guide(가이드) · doc(설계 문서) · archive(지난 작업 기록). 비우면 모두"))] = "",
+        limit: Annotated[int, Field(ge=1, le=100, description="돌려줄 최대 수(1 ~ 100, 기본 20)")] = 20,
+    ) -> _KNOWLEDGE_HITS:
         return _make_client().search_knowledge(q, kind=kind or None, limit=limit)
 
     @mcp.tool(
         name="get_glossary_term",
+        **_hints(read=True),
         description=(
-            "승인된 용어집에서 용어 1개의 정의를 조회한다. 보고서에서 용어를 정확한 승인 "
-            "정의로 서술할 때. → {term, definition, domain, term_en, aliases, related_doc_count}"
+            "MX 백서의 승인된 용어집에서 용어 하나의 정의를 돌려준다 — 승인된 정의 · 분야 · 영문 · 별칭 · 이 용어가 나오는 문서 "
+            "수. 용어 글자가 정확히 맞아야 한다(별칭으로도 찾는다).\n\n"
+            "언제 쓰나 — 보고서 · 답에서 용어를 회사가 승인한 정의로 적어야 할 때(예 'SEI', '스웰링'). 철자를 모르거나 비슷한 "
+            "용어를 훑으려면 list_glossary(부분 검색), 그 용어가 나오는 문서를 찾으려면 search_documents 다.\n\n"
+            "돌려주는 꼴 — {term, definition, domain, term_en, aliases, related_doc_count}. 같은 글자가 여러 분야에 있으면 "
+            "domain 으로 고른다. 없는 용어는 오류(404)로 온다 — list_glossary 로 찾아 다시 부른다."
         ),
     )
-    def get_glossary_term(term: str, domain: str = "") -> dict[str, Any]:
+    def get_glossary_term(
+        term: Annotated[str, Field(description="찾을 용어(정확한 글자 또는 별칭)")],
+        domain: Annotated[str, Field(description="분야 slug(예 general · ml · network · semiconductor · ev — 관리자가 늘릴 수 있다). 비우면 분야 무관")] = "",
+    ) -> _TERM:
         return _make_client().get_glossary_term(term, domain=domain or None)
 
     @mcp.tool(
         name="list_glossary",
+        **_hints(read=True),
         description=(
-            "승인된 용어 목록/검색(q, domain 선택). 보고서 용어 근거 확보. "
-            "→ {items:[{term, definition, domain, ...}], total}"
+            "MX 백서의 승인된 용어집을 목록으로 돌려준다 — q 로 용어 글자를 부분 검색하고 domain 으로 분야를 거른다. 정의까지 "
+            "함께 온다.\n\n"
+            "언제 쓰나 — 용어 철자를 모를 때(예 q='스웰'), 한 분야의 용어를 훑어 보고서 용어 근거를 모을 때, 보고서 끝의 용어 "
+            "풀이를 만들 때. 승인된 용어만 나온다(제안 중인 용어는 없다). 용어 하나를 정확히 알면 get_glossary_term 이 "
+            "가볍다(별칭 · 관련 문서 수까지). 용어가 나오는 문서는 search_documents 로 찾는다.\n\n"
+            "돌려주는 꼴 — {items:[{term, definition, domain, …}], total, page, size}. 첫 쪽만 돌려준다 — total 이 돌려준 "
+            "수보다 크면 잘린 것이니 q · domain 을 좁혀 다시 부른다. size 는 1 ~ 200."
         ),
     )
-    def list_glossary(q: str = "", domain: str = "", size: int = 30) -> dict[str, Any]:
+    def list_glossary(
+        q: Annotated[str, Field(description="용어 글자 부분 검색. 비우면 거르지 않는다")] = "",
+        domain: Annotated[str, Field(description="분야 slug(예 general · ml · network · semiconductor · ev). 비우면 모든 분야")] = "",
+        size: Annotated[int, Field(ge=1, le=200, description="돌려줄 최대 수(1 ~ 200, 기본 30)")] = 30,
+    ) -> _GLOSSARY:
         return _make_client().list_glossary(q=q or None, domain=domain or None, size=size)
 
     @mcp.tool(
         name="get_backlinks",
+        **_hints(read=True),
         description=(
-            "이 문서를 참조하는(가리키는) 문서 목록. 주제의 영향 범위·연관 문서 근거. "
-            "→ [{slug, title, sections_referenced, anchor}]"
+            "MX 백서 문서 한 장을 본문 링크로 가리키는 다른 문서 목록을 돌려준다(역링크) — 어느 문서가 이 문서를 몇 섹션에서 "
+            "어디로 가리키는지.\n\n"
+            "언제 쓰나 — 이 문서를 고치면 영향받는 문서를 찾을 때, 주제의 쓰임새 · 연관 문서 근거를 모을 때. 본문 링크가 아니라 "
+            "'전제로 한다 · 인용한다' 같은 의미 관계는 get_relationships 이고, 여러 홉 이웃은 get_related_subgraph 다.\n\n"
+            "돌려주는 꼴 — [{slug, title, sections_referenced, anchor}]. 내가 볼 수 있는 문서만. 가리키는 문서가 없으면 빈 "
+            "목록이다. 결과의 slug 는 get_document_outline 으로 이어 읽는다. 이 문서가 가리키는 쪽(나가는 링크)은 이 도구가 "
+            "아니라 get_section 의 블록 본문(문서 링크 카드 · 본문 링크)에서 본다."
         ),
     )
-    def get_backlinks(slug: str) -> list[dict[str, Any]]:
+    def get_backlinks(slug: _Slug) -> _BACKLINKS:
         return _make_client().get_backlinks(slug)
 
     # ── export (문서 → Word/PPT/PDF/MD 파일로 저장) ────────────────────
 
     @mcp.tool(
         name="export_document",
+        **_hints(read=False, destructive=not http),
         description=(
-            "위키 문서를 파일로 렌더해 로컬 경로에 저장한다. format: docx(Word) | pptx | "
-            "pdf | markdown. AI 가 위키를 읽고 작성한 보고서를 Word 파일로 받을 때 사용 "
-            "(먼저 create_document 로 저장해 slug 확보 후 호출). 표·리스트·이미지·콜아웃·"
-            "코드는 고품질, 차트/수식은 데이터 표/텍스트로 폴백. → {path, size, format, "
-            "download_url}"
+            "MX 백서 문서 한 장을 docx(Word) · pptx · pdf · markdown 파일로 렌더한다. "
+            + ("서버에 파일을 남기지 않고 받는 주소(download_url)를 돌려준다 — 사용자에게 그 주소를 알린다. "
+               if http else "이 PC 의 out_path 에 저장한다(비우면 지금 폴더의 <slug>.<format>, 같은 이름이 있으면 덮어쓴다). ")
+            + "표 · 목록 · 이미지 · 콜아웃 · 코드는 원래 꼴로, 차트 · 수식은 데이터 표 · 글로 바꿔 싣는다.\n\n"
+            "언제 쓰나 — 위키를 읽고 쓴 보고서를 Word · PDF 로 받을 때. 먼저 create_document 로 문서를 만들고 insert_block 으로 "
+            "채운 뒤 slug 로 부른다. 문서 내용을 읽기만 하려면 get_document_outline · get_section 이 낫다.\n\n"
+            "돌려주는 꼴 — {path, size, format, artifact_id, download_url}. docx · pptx 는 서버에 내보내기 산출물로 남아 "
+            "download_url 로 다시 받을 수 있다. pdf 는 서버에 PDF 렌더러가 없으면 오류(501)다. 쓰기 권한(write scope) 토큰이 "
+            "필요하다."
         ),
     )
-    def export_document(slug: str, format: str = "docx", out_path: str = "") -> dict[str, Any]:
+    def export_document(
+        slug: _Slug,
+        format: Annotated[Literal["docx", "pptx", "pdf", "markdown"], Field(description="파일 형식 — docx(Word, 기본) · pptx · pdf · markdown")] = "docx",
+        out_path: Annotated[str, Field(description=(
+            "저장할 경로 — 사용자 PC(stdio) 에서만 쓴다. 비우면 <slug>.<format>. 게이트웨이(http) 모드에서는 무시하고 저장하지 않는다"))] = "",
+    ) -> _EXPORTED:
         client = _make_client()
         _require_token(client)
         # http 모드(게이트웨이)는 서버 컨테이너에 파일을 쓰지 않는다 — out_path 가 부른 사람의 PC 가 아니라 서버 쪽 경로라
@@ -1182,13 +1833,23 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @wiki_tool(
         name="wiki_index",
-        **_WIKI_READ,
+        **_hints(read=True),
         description=(
-            "AI 위키 목록(Karpathy index) — 내가 볼 수 있는 위키 문서를 갈래(엔티티 유형 · 사례 · 문답)별로. 위키로 답하기 전에 "
-            "가장 먼저 읽는다. kind 로 갈래 key(part · failure-mode · sim-case · qa …)를 고른다. → 목록 마크다운"
+            "MX 백서 AI 위키(원천을 근거로 AI 가 짓고 사람이 검토하는 지식 문서)의 목록을 갈래별로 돌려준다 — 엔티티 유형(부품 · "
+            "불량 유형 · 재료 …) · 해석 사례 · 현장 사례 · 문답. 갈래마다 문서 제목과 한 줄 요약이 붙고, 많은 갈래는 앞의 일부만 "
+            "싣고 남은 수를 적는다.\n\n"
+            "언제 쓰나 — 위키로 답하기 전에 가장 먼저 읽어 무엇이 있는지 본다. 물음으로 바로 찾으려면 wiki_search, 근거를 모아 "
+            "답까지 받으려면 wiki_ask, 문서 한 장은 wiki_read 다. 사람이 쓴 일반 백서 문서는 이 목록에 없다 — search_documents "
+            "를 쓴다.\n\n"
+            "돌려주는 꼴 — 마크다운 한 덩어리('## 갈래(key) — 수' 아래 '- [[slug|제목]] — 요약'). 내가 볼 수 있는 문서만. 갈래가 "
+            "많으면 kind 로 하나만 고른다."
         ),
     )
-    def wiki_index(kind: str = "") -> str:
+    def wiki_index(
+        kind: Annotated[str, Field(description=(
+            "갈래 key 하나만 — 엔티티 유형 key(part · failure-mode · material · sim-case · field-case …) 또는 문서 갈래(qa · "
+            "concept · analysis …). 목록의 '(key)' 를 그대로. 비우면 모두"))] = "",
+    ) -> _WIKI_INDEX:
         idx, _ = _make_client().wiki("GET", "/index")
         out = [f"# 위키 목록 (규칙서 v{idx.get('version')} · {idx.get('at')} KST · 문서 {idx.get('docs')} · 원천 {idx.get('sources')})"]
         for sec in idx.get("sections") or []:
@@ -1203,25 +1864,39 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @wiki_tool(
         name="wiki_search",
-        **_WIKI_READ,
+        **_hints(read=True),
         description=(
-            "물음으로 위키 문서를 찾는다 — 물음에 이름 · 별칭이 든 엔티티의 문서(via entity)와 검색이 찾은 문서(via search). "
-            "→ {pages:[{slug, title, kind, via}], entities:[{id, name, type_key}]}"
+            "물음 하나로 MX 백서 AI 위키 문서를 찾는다 — 물음에 이름 · 별칭이 든 엔티티(부품 · 재료 · 불량 유형 …)의 문서(via "
+            "entity)와 전문 검색이 찾은 문서(via search)를 함께. 답을 짓지 않고 후보 문서만 돌려준다.\n\n"
+            "언제 쓰나 — 어느 위키 문서를 읽을지 고를 때. 찾은 slug 는 wiki_read 로 근거와 함께 읽고, 엔티티는 wiki_entity 로 "
+            "자세히 본다. 근거를 모아 답까지 받으려면 wiki_ask, 갈래 전체를 훑으려면 wiki_index 다. 사람이 쓴 일반 백서 문서는 "
+            "search_documents 로 찾는다.\n\n"
+            "돌려주는 꼴 — {pages:[{slug, title, kind, via}], entities:[{id, name, type_key}]}. 내가 볼 수 있는 문서만. 맞는 것이 "
+            "없으면 빈 목록이다."
         ),
     )
-    def wiki_search(query: str) -> dict[str, Any]:
+    def wiki_search(query: Annotated[str, Field(description="찾을 물음 · 이름(예 'A 모델 힌지 균열 원인')")]) -> _WIKI_FOUND:
         data, _ = _make_client().wiki("GET", "/search", query={"q": query})
         return data or {"pages": [], "entities": []}
 
     @wiki_tool(
         name="wiki_read",
-        **_WIKI_READ,
+        **_hints(read=True),
         description=(
-            "위키 문서 한 장 — 절 · 블록(id · 글)과 블록마다 근거(원천 짧은 id · 위치 · 인용). 답에 쓰려면 근거를 함께 옮긴다. "
-            "→ {slug, title, kind, managed, audience, entity, sections:[{title, blocks:[{id, type, text, cites}]}]}"
+            "MX 백서 AI 위키 문서 한 장을 읽는다 — 절 · 블록(id · 유형 · 글)과 블록마다 근거(원천 짧은 id · 위치 · 인용 글). "
+            "문서 갈래 · 보이기 범위 · 다루는 엔티티도 함께 온다.\n\n"
+            "언제 쓰나 — wiki_index · wiki_search 로 고른 위키 문서를 근거와 함께 읽을 때. 답에 쓰려면 근거(cites)를 함께 "
+            "옮긴다. 근거 원천의 본문은 wiki_source, 문서 고치기 제안은 wiki_propose(block_id 를 여기서 얻는다)다. 사람이 쓴 일반 "
+            "문서는 get_document_outline · get_section 이 낫다.\n\n"
+            "돌려주는 꼴 — {slug, title, kind, managed, audience, entity, sections:[{title, blocks:[{id, type, text, truncated?, "
+            "cites}]}]}. 문단 · 콜아웃은 본문을 1,500자까지 싣고 넘으면 truncated=true 를 단다(전문은 get_block). 나머지 블록은 "
+            "한 줄 요지다."
         ),
     )
-    def wiki_read(slug: str, with_citations: bool = True) -> dict[str, Any]:
+    def wiki_read(
+        slug: _Slug,
+        with_citations: Annotated[bool, Field(description="true(기본)면 블록마다 근거를 싣는다. false 면 글만(가볍다)")] = True,
+    ) -> _WIKI_PAGE:
         client = _make_client()
         info, _ = client.wiki("GET", f"/pages/{quote(slug, safe='')}")
         doc, _meta, _h = client._request("GET", f"/api/v1/documents/{quote(slug, safe='')}",
@@ -1230,7 +1905,9 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
         sections = []
         for sec in _walk_sections(((doc or {}).get("content") or {}).get("sections") or []):
             blocks = [{"id": b.get("id"), "type": b.get("type"), "text": _block_hint(b) if b.get("type") not in ("paragraph", "callout")
-                       else (b.get("text") or "")[:1500],
+                       else (b.get("text") or "")[:_WIKI_TEXT_MAX],
+                       **({"truncated": True} if b.get("type") in ("paragraph", "callout")
+                          and len(b.get("text") or "") > _WIKI_TEXT_MAX else {}),
                        "cites": [{"short": c.get("short"), "title": c.get("title"), "locator": c.get("locator"),
                                   "quote": c.get("quote")} for c in cites.get(b.get("id") or "", [])]}
                       for b in _iter_blocks(sec.get("blocks") or [])]
@@ -1241,22 +1918,42 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @wiki_tool(
         name="wiki_source",
-        **_WIKI_READ,
-        description="위키 원천 한 건(볼 수 있을 때만) — 종류 · 출처 · 생긴 때 · 본문(payload) · 첨부. → 원천 JSON",
+        **_hints(read=True),
+        description=(
+            "MX 백서 AI 위키의 원천 한 건을 돌려준다 — 위키 문장의 근거가 된 해석 결과 · 현장 불량 · 보고서 · 문답 같은 기록의 "
+            "종류 · 출처 시스템 · 생긴 때 · 본문(payload) · 첨부. 내가 볼 수 있는 원천만.\n\n"
+            "언제 쓰나 — wiki_ask 각주의 sources[].source_id 나 wiki_submit_source 결과의 id 를 따라가 원래 값을 확인할 때, 숫자 · 인용을 원천 "
+            "그대로 옮겨야 할 때. wiki_read 의 근거는 짧은 id(src_…)만 싣는다 — 짧은 id 로는 이 도구가 찾지 못하니 인용 글"
+            "(quote)과 위치(locator)를 그대로 쓴다. 위키에 새 원천을 들이려면 wiki_submit_source 다.\n\n"
+            "돌려주는 꼴 — 원천 JSON(종류마다 본문 꼴이 다르다). 볼 수 없는 원천 · 없는 id · UUID 가 아닌 id 는 오류로 온다."
+        ),
     )
-    def wiki_source(id: str) -> dict[str, Any]:
+    def wiki_source(
+        id: Annotated[str, Field(description="원천 id(UUID) — wiki_ask 각주의 sources[].source_id · wiki_submit_source 결과의 id. 짧은 id(src_…)는 받지 않는다")],
+    ) -> _WIKI_SOURCE:
         data, _ = _make_client().wiki("GET", f"/sources/{quote(id, safe='')}")
         return data or {}
 
     @wiki_tool(
         name="wiki_entity",
-        **_WIKI_READ,
+        **_hints(read=True),
         description=(
-            "엔티티(부품 · 모델 · 불량 유형 …) 한 개 — id 또는 이름(+유형)으로. 이름 · 별칭 · 외부 id(만든 범위의 사람만) · "
-            "문서 · 위키 관계(깊이 1). → {entity, relations:[{subject, predicate, object}]}"
+            "MX 백서 AI 위키의 엔티티(제품 모델 · 부품 · 재료 · 불량 유형 · 해석 사례 …) 하나를 돌려준다 — 이름 · 별칭 · 외부 id(그 "
+            "범위를 볼 수 있는 사람만) · 이 엔티티의 위키 문서 · 위키 관계(깊이 1). id 로, 또는 이름(+유형)으로 찾는다 — 이름이면 "
+            "가장 맞는 하나를 고른다.\n\n"
+            "언제 쓰나 — 물음의 대상(예 'A 모델의 힌지')이 위키에서 무엇과 이어지는지 볼 때. 엔티티 후보를 여럿 보려면 "
+            "wiki_search(entities), 관계를 두 홉까지 펼치려면 wiki_graph, 엔티티 문서 본문은 wiki_read 다.\n\n"
+            "돌려주는 꼴 — {entity, relations:[{subject, predicate, predicate_key, object}]}. 못 찾으면 entity=null 과 note. name "
+            "· id 중 하나는 준다."
         ),
     )
-    def wiki_entity(name: str = "", id: str = "", type: str = "") -> dict[str, Any]:
+    def wiki_entity(
+        name: Annotated[str, Field(max_length=200, description="엔티티 이름 · 별칭(200자까지). id 를 주면 무시")] = "",
+        id: Annotated[str, Field(description="엔티티 id(UUID) — wiki_search 의 entities[].id. 주면 이름보다 앞선다")] = "",
+        type: Annotated[str, Field(description=(
+            "이름으로 찾을 때 유형 key 로 좁힌다 — product-model · part · material · supplier · failure-mode · mechanism · "
+            "field-case · sim-case · reliability-test · countermeasure · concept …(위키 설정으로 늘어난다). 비우면 모든 유형"))] = "",
+    ) -> _WIKI_ENTITY:
         client = _make_client()
         if not id:
             rows, _ = client.wiki("GET", "/entities", query={"q": name, "type": type or None, "limit": 5})
@@ -1275,13 +1972,25 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @wiki_tool(
         name="wiki_graph",
-        **_WIKI_READ,
+        **_hints(read=True),
         description=(
-            "위키 문서에서 위키 관계를 따라간 이웃(깊이 1~2). predicates 로 술어 key 를 고른다(비면 모두). "
-            "→ {root, nodes, edges:[{subject, predicate, predicate_key, object}]}"
+            "MX 백서 AI 위키 문서 한 장에서 위키 관계(부품의 일부 · 원인 · 시험 · 대책 …)를 따라간 이웃 문서를 깊이 1 ~ 2 로 "
+            "돌려준다. predicates 로 술어 key 를 골라 원하는 관계만 볼 수 있다.\n\n"
+            "언제 쓰나 — '이 불량 유형의 원인과 대책'처럼 관계를 따라 근거를 넓힐 때. 사람이 만든 문서 관계(인용한다 · 전제로 "
+            "한다)까지 넓게 보려면 get_related_subgraph, 엔티티 하나의 직접 관계는 wiki_entity 다. 이웃 문서는 wiki_read 로 "
+            "읽는다.\n\n"
+            "돌려주는 꼴 — {root, nodes:[slug], edges:[{subject, predicate, predicate_key, object}]}. 위키가 지은 관계(source="
+            "wiki)만 싣는다. depth 는 2 까지다(넓게는 get_related_subgraph)."
         ),
     )
-    def wiki_graph(slug: str, depth: int = 1, predicates: list[str] | None = None) -> dict[str, Any]:
+    def wiki_graph(
+        slug: _Slug,
+        depth: Annotated[int, Field(description="따라갈 깊이(1 ~ 2, 기본 1 — 넘으면 2 로)", json_schema_extra={"minimum": 1, "maximum": 2})] = 1,
+        predicates: Annotated[list[str] | None, Field(description=(
+            "남길 술어 key — part-of · variant-of · uses-material · supplied-by · has-failure-mode · caused-by · observed-in · "
+            "reproduced-by · simulated-with · tested-by · mitigated-by · verified-by · about-model · about-part · in-stage · "
+            "in-project · correlates-with · same-as …(위키 설정으로 늘어난다). 비우면 모두"))] = None,
+    ) -> _WIKI_GRAPH:
         sub = _make_client().get_subgraph(slug, max(1, min(depth, 2)))
         edges = [{"subject": e.get("subject_slug"), "predicate": e.get("predicate"), "predicate_key": e.get("predicate_key"),
                   "object": e.get("object_slug")} for e in sub.get("edges") or []
@@ -1291,35 +2000,59 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @wiki_tool(
         name="wiki_ask",
+        **_hints(read=False),
         description=(
-            "위키로 답한다(서버의 묻기 — 목록 · 엔티티 · 검색 · 문서 · 원천 순으로 근거를 모아 답에 [n] 각주). 답이 없으면 "
-            "'위키에 아직 없다' 와 질문 id(나만 보는 질문으로 남긴다). → {answer, citations:[{n, slug, title, section, block_id, "
-            "sources}], miss, question_id, pages, scope} — scope 는 읽은 근거 모두의 범위(wiki_fileback 의 audience 로)"
+            "MX 백서 AI 위키로 물음에 답한다 — 서버가 목록 · 엔티티 · 검색 · 문서 · 원천 차례로 근거를 모아 답을 짓고, 근거마다 "
+            "[n] 각주를 단다. 위키에 답이 없으면 '위키에 아직 없다'고 하고 그 물음을 나만 보는 질문으로 남긴다(질문 id).\n\n"
+            "언제 쓰나 — 위키에 근거가 있는 기술 물음에 근거 붙은 답이 필요할 때. 좋은 답이면 wiki_fileback 으로 위키에 문답 "
+            "문서로 남긴다(citations · scope 를 그대로 넘긴다). 직접 문서를 골라 읽으려면 wiki_search → wiki_read 다. 서버 LLM "
+            "을 쓰므로 느리고, 사람마다 1분에 20번까지다.\n\n"
+            "돌려주는 꼴 — {answer, citations:[{n, slug, title, section, block_id, sources:[{source_id, short, title}]}], miss, "
+            "question_id, pages, scope}. scope 는 읽은 근거 모두의 보이기 범위다. 부를 때마다 위키 기록이 남고, 답이 없으면 "
+            "질문 대기열에 남는다."
         ),
     )
-    def wiki_ask(question: str) -> dict[str, Any]:
+    def wiki_ask(question: Annotated[str, Field(description="물음 한 문장(예 'A 모델 힌지 균열의 주된 원인은?')")]) -> _WIKI_ANSWER:
         data, _ = _make_client().wiki("POST", "/ask", body={"question": question})
         return data or {}
 
     @wiki_tool(
         name="wiki_log",
-        **_WIKI_READ,
-        description="위키 기록(덧붙이기만 — 들이기 · 묻기 · 검토 · 되돌림 …)의 최근 n 줄. → ['[YYYY-MM-DD HH:MM] op | 제목']",
+        **_hints(read=True),
+        description=(
+            "MX 백서 AI 위키의 활동 기록 최근 n 줄을 돌려준다 — 원천 들이기 · 묻기 · 검토 · 되돌림 · 점검처럼 위키에 일어난 일을 "
+            "덧붙이기만 하는 기록이다. 새것이 먼저 온다.\n\n"
+            "언제 쓰나 — 위키에 최근 무엇이 들어오고 바뀌었는지 볼 때, 내가 보낸 원천(wiki_submit_source) · 제안(wiki_propose) · "
+            "문답(wiki_fileback)이 처리됐는지 확인할 때. op 는 일의 이름(ingest · query · review · revert · lint …)이다. 결함 "
+            "목록은 wiki_lint_report, 답하지 못한 물음은 wiki_questions, 문서 목록은 wiki_index 다.\n\n"
+            "돌려주는 꼴 — 글 목록 ['[YYYY-MM-DD HH:MM] op | 제목'](시각은 분까지). 내가 볼 수 있는 기록만. n 은 1 ~ 200 — 더 "
+            "오래된 기록은 이 도구로 보지 않는다."
+        ),
     )
-    def wiki_log(n: int = 20) -> list[str]:
+    def wiki_log(n: Annotated[int, Field(description="최근 몇 줄(1 ~ 200, 기본 20 — 넘으면 200 으로)", json_schema_extra={"minimum": 1, "maximum": 200})] = 20) -> _WIKI_LOG:
         rows, _ = _make_client().wiki("GET", "/log", query={"limit": max(1, min(n, 200))})
         return [f"[{(r.get('at') or '')[:16].replace('T', ' ')}] {r.get('op')} | {r.get('title')}" for r in rows or []]
 
     @wiki_tool(
         name="wiki_lint_report",
-        **_WIKI_READ,
+        **_hints(read=True),
         description=(
-            "위키 점검(lint) — 내가 볼 수 있는 열린 결함(규칙 · 제목 · 문서 · 남긴 질문)과 규칙별 수 · 마지막 점검. "
-            "rule 로 거른다(orphan · uncited · stale · contradiction · missing_page · missing_link · gap · schema · stuck_review). "
-            "→ {last_run, by_rule, total, findings[{rule, severity, title, status, docs, question_id}]}"
+            "MX 백서 AI 위키의 점검(lint) 결과를 돌려준다 — 내가 볼 수 있는 열린 결함(규칙 · 심각도 · 한 줄 설명 · 걸린 문서 · "
+            "남긴 질문)과 규칙별 수, 마지막 점검 때. 고아 문서 · 근거 없음 · 낡음 · 모순 · 빠진 문서 · 빠진 링크 · 빈틈 · 스키마 · "
+            "검토 멈춤을 잡는다.\n\n"
+            "언제 쓰나 — 위키 품질을 돌아볼 때, 고칠 거리를 찾아 wiki_propose 로 제안하거나 원천을 보탤(wiki_submit_source) 때. "
+            "답하지 못한 물음은 wiki_questions, 최근 활동은 wiki_log 다.\n\n"
+            "돌려주는 꼴 — {last_run, by_rule, total, findings:[{rule, severity, title, status, docs, question_id}]}. findings 는 "
+            "최대 limit 개 — total 이 그보다 크면 잘린 것이니 rule 로 좁힌다."
         ),
     )
-    def wiki_lint_report(rule: str = "", limit: int = 30) -> dict[str, Any]:
+    def wiki_lint_report(
+        rule: Annotated[Literal["", "orphan", "uncited", "stale", "contradiction", "missing_page", "missing_link", "gap", "schema",
+                                "stuck_review"], Field(description=(
+            "규칙 하나로 거른다 — orphan(아무도 안 가리킴) · uncited(근거 없음) · stale(낡음) · contradiction(모순) · "
+            "missing_page(빠진 문서) · missing_link(빠진 링크) · gap(빈틈) · schema(꼴 어긋남) · stuck_review(검토 멈춤). 비우면 모두"))] = "",
+        limit: Annotated[int, Field(description="돌려줄 결함 최대 수(1 ~ 200, 기본 30 — 넘으면 200 으로)", json_schema_extra={"minimum": 1, "maximum": 200})] = 30,
+    ) -> _WIKI_LINT:
         rows, meta = _make_client().wiki("GET", "/lint/findings",
                                          query={"rule": rule or None, "limit": max(1, min(limit, 200))})
         meta = meta or {}
@@ -1329,21 +2062,48 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @wiki_tool(
         name="wiki_questions",
-        **_WIKI_READ,
-        description="위키 질문 대기열(내가 볼 수 있는 것) — 위키가 아직 답하지 못한 물음. → [{id, text, status, asked_count, mine}]",
+        **_hints(read=True),
+        description=(
+            "MX 백서 AI 위키의 질문 대기열을 돌려준다 — 위키가 아직 답하지 못했거나 사람 · 실험이 필요한 물음과 그 상태 · 물은 "
+            "수 · 내가 물었는지. 내가 볼 수 있는 물음만.\n\n"
+            "언제 쓰나 — 위키에 무엇이 비어 있는지 볼 때, 답할 수 있는 물음을 찾아 원천을 보탤(wiki_submit_source) 때. 새 물음을 "
+            "남기려면 wiki_add_question, 물음에 바로 답을 받으려면 wiki_ask 다. 점검이 찾은 결함은 wiki_lint_report 다.\n\n"
+            "돌려주는 꼴 — [{id, text, status, asked_count, mine}]. asked_count 는 같은 물음을 물은 수(클수록 많이 궁금해한다), "
+            "mine 은 내가 물었는지. 최대 limit 개(1 ~ 200)이고 다음 쪽은 없다 — 다 차면 status 로 좁힌다."
+        ),
     )
-    def wiki_questions(status: str = "open", limit: int = 50) -> list[dict[str, Any]]:
+    def wiki_questions(
+        status: Annotated[Literal["", "open", "asking", "answered", "needs_human", "needs_experiment", "closed", "dropped"],
+                          Field(description=(
+                              "상태로 거른다 — open(기본, 열림) · asking(묻는 중) · answered(답함) · needs_human(사람이 답해야) · "
+                              "needs_experiment(실험이 필요) · closed(닫힘) · dropped(버림). 비우면 모든 상태"))] = "open",
+        limit: Annotated[int, Field(description="돌려줄 최대 수(1 ~ 200, 기본 50 — 넘으면 200 으로)", json_schema_extra={"minimum": 1, "maximum": 200})] = 50,
+    ) -> _WIKI_QUESTIONS:
         rows, _ = _make_client().wiki("GET", "/questions", query={"status": status or None, "limit": max(1, min(limit, 200))})
         return rows or []
 
     @wiki_tool(
         name="wiki_submit_source",
+        **_hints(read=False, idempotent=True),
         description=(
-            "원천 봉투(mxwp-source/1 — docs/llm-wiki CONTRACTS §3)를 보낸다. 위키에 새 사실을 들이는 길(근거가 원천에 남는다). "
-            "범위는 내가 가진 토큰 안에서, 주인은 나. → {id, short, dedup, doc_slug, ingest_state}"
+            "MX 백서 AI 위키에 원천 하나를 들인다 — 해석 결과 · 현장 불량 · 보고서 · 문답 · 메모 같은 기록을 정해진 봉투"
+            "(mxwp-source/1)에 담아 보내면, 위키가 그것을 근거로 문서를 짓거나 고친다(ingest=true). 근거가 원천에 남는다.\n\n"
+            "언제 쓰나 — 위키에 새 사실을 들일 때 — 위키 문서를 직접 고치지 않고 이 길로 넣는다. 문서 문장을 고치자는 것은 "
+            "wiki_propose(사람이 검토), wiki_ask 의 답을 남기는 것은 wiki_fileback 이다. 같은 원천(같은 출처 · ref)을 다시 보내면 "
+            "새로 만들지 않고 그것을 돌려준다(dedup).\n\n"
+            "돌려주는 꼴 — {id, short, dedup, doc_slug, ingest_state}. 봉투 꼴이 틀리면 키별 오류(422)다. 보이기 범위는 내가 가진 "
+            "토큰 안에서만, 주인은 나다. 쓰기 권한(write scope) 토큰이 필요하다."
         ),
     )
-    def wiki_submit_source(envelope: dict[str, Any], ingest: bool = True) -> dict[str, Any]:
+    def wiki_submit_source(
+        envelope: Annotated[dict[str, Any], Field(
+            description=(
+                "원천 봉투 — {schema: 'mxwp-source/1', kind, origin: {system, ref, rev?, url?}, title, captured_at, audience, "
+                "sensitivity, body, owner?, subject_hints?, attachments?}. 모르는 키는 거부된다. body 꼴은 kind 마다 다르다"),
+            json_schema_extra=_ENVELOPE_SCHEMA,
+        )],
+        ingest: Annotated[bool, Field(description="true(기본)면 받자마자 위키에 들인다. false 면 원천만 남긴다")] = True,
+    ) -> _WIKI_SOURCE_IN:
         client = _make_client()
         _require_token(client)
         data, _ = client.wiki("POST", "/sources", body=envelope, query={"ingest": "true" if ingest else "false"})
@@ -1351,15 +2111,31 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @wiki_tool(
         name="wiki_fileback",
+        **_hints(read=False, idempotent=True),
         description=(
-            "wiki_ask 의 답을 위키에 남긴다(qa 원천 → 들이기 → 문답 문서). citations 는 wiki_ask 가 준 각주 {n, slug, block_id} 그대로 — "
-            "답의 [n] 을 남긴 근거 차례로 바꾼다. audience 는 wiki_ask 의 scope 를 그대로(비면 각주 문서들의 범위 · 근거가 없으면 "
-            "나만) — 근거보다 넓게는 못 남긴다. "
-            "→ {id, short, dedup, audience, ingest_state}"
+            "wiki_ask 로 받은 답을 MX 백서 AI 위키에 문답으로 남긴다 — 문답(qa) 원천을 만들어 들이고, 위키가 문답 문서로 짓는다. "
+            "답의 [n] 각주는 남긴 근거 차례로 바뀐다.\n\n"
+            "언제 쓰나 — wiki_ask 의 답이 쓸 만해 다음 사람도 보게 하고 싶을 때. citations 는 wiki_ask 의 각주를, audience 는 "
+            "wiki_ask 의 scope 를 그대로 넘긴다. 위키에 없는 새 사실은 wiki_submit_source, 문서 문장 고치기는 wiki_propose 다. "
+            "같은 문답을 다시 보내면 새로 만들지 않는다(dedup).\n\n"
+            "돌려주는 꼴 — {id, short, dedup, audience, ingest_state}. 보이기 범위는 근거보다 넓게 남기지 못하고(422) 내 토큰 "
+            "밖이면 막힌다(403). 쓰기 권한(write scope) 토큰이 필요하다."
         ),
     )
-    def wiki_fileback(question: str, answer: str, citations: list[dict[str, Any]], outcome: str = "solved",
-                      audience: list[str] | None = None) -> dict[str, Any]:
+    def wiki_fileback(
+        question: Annotated[str, Field(min_length=2, max_length=2000, description="물음(2 ~ 2,000자) — wiki_ask 에 보낸 그대로")],
+        answer: Annotated[str, Field(min_length=1, max_length=20000, description="답(1 ~ 20,000자) — wiki_ask 의 answer 그대로([n] 각주 포함)")],
+        citations: Annotated[list[dict[str, Any]], Field(
+            description="각주 — wiki_ask 의 citations 를 그대로(항목마다 slug 필수, block_id · n 은 있으면). 30개까지",
+            json_schema_extra={"maxItems": 30, "items": {"type": "object", "required": ["slug"], "properties": {
+                "slug": {"type": "string", "description": "근거 문서 slug"},
+                "block_id": {"type": ["string", "null"], "description": "근거 블록 id"},
+                "n": {"type": ["integer", "null"], "minimum": 1, "maximum": 999, "description": "답의 [n]"}}}},
+        )],
+        outcome: Annotated[Literal["solved", "partial", "unknown"], Field(description=(
+            "답의 결말 — solved(기본, 풀림) · partial(일부만) · unknown(위키로는 모름)"))] = "solved",
+        audience: _WikiAudience = None,
+    ) -> _WIKI_FILED:
         client = _make_client()
         _require_token(client)
         body = {"question": question, "answer": answer, "outcome": outcome,
@@ -1370,15 +2146,34 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @wiki_tool(
         name="wiki_propose",
+        **_hints(read=False),
         description=(
-            "위키 문서를 고치는 제안 — 늘 사람이 검토한다(검토 큐). ops: [{op:'block.insert', doc, section, block, cites, why} | "
-            "{op:'block.update', doc, block_id, block, cites, why} | {op:'block.delete', doc, block_id, why}], relations: "
-            "[{subject, predicate, object, cites, why}]. block 은 {type: paragraph|list|table|callout, text|items|headers+rows}, "
-            "cites 는 [{sid: 'src_…', loc, quote?}] — 숫자는 원천 값 그대로. → {id, short, status, validation}"
+            "MX 백서 AI 위키 문서를 고치자는 제안을 낸다 — 블록 넣기 · 고치기 · 지우기(ops)와 위키 관계 더하기(relations)를 "
+            "한 묶음으로. 바로 바뀌지 않고 늘 사람이 검토한다(검토 대기열). 넣고 고치는 블록에는 원천 근거(cites)를 단다 — "
+            "숫자는 원천 값 그대로.\n\n"
+            "언제 쓰나 — wiki_read · wiki_lint_report 로 틀린 문장 · 빠진 내용을 찾았을 때. 위키 문서는 insert_block · "
+            "update_block 으로 고치지 못한다(서버가 막는다). 새 사실 자체를 들이려면 wiki_submit_source, 답을 남기려면 "
+            "wiki_fileback 이다. block_id 는 wiki_read 의 blocks[].id, 근거 sid 는 cites[].short 다.\n\n"
+            "돌려주는 꼴 — {id, short, status, validation}. ops · relations 중 하나는 있어야 한다. 근거 · 술어가 틀리면 HTTP 오류 "
+            "없이 status=failed 와 validation 에 까닭이 온다 — 고쳐 다시 낸다. 쓰기 권한(write scope) 토큰이 필요하다."
         ),
     )
-    def wiki_propose(summary: str, ops: list[dict[str, Any]] | None = None,
-                     relations: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    def wiki_propose(
+        summary: Annotated[str, Field(min_length=1, max_length=1000, description="제안 요약(1 ~ 1,000자) — 검토자가 처음 읽는다")],
+        ops: Annotated[list[dict[str, Any]] | None, Field(
+            max_length=80,
+            description=(
+                "블록 변경(80개까지) — {op: 'block.insert', doc, section, after?, block, cites, why} · {op: 'block.update', doc, "
+                "block_id, block, cites, why} · {op: 'block.delete', doc, block_id, why}. block 은 paragraph · list · table · "
+                "callout, cites 는 [{sid: 'src_…', loc, quote?}]"),
+            json_schema_extra={"anyOf": [{"type": "array", **_PROPOSE_OPS}, {"type": "null"}]},
+        )] = None,
+        relations: Annotated[list[dict[str, Any]] | None, Field(
+            max_length=40,
+            description="위키 관계 더하기(40개까지) — {subject, predicate(위키 술어 key), object, cites?, confidence?, why}",
+            json_schema_extra={"anyOf": [{"type": "array", **_PROPOSE_RELATIONS}, {"type": "null"}]},
+        )] = None,
+    ) -> _WIKI_PROPOSAL:
         client = _make_client()
         _require_token(client)
         data, _ = client.wiki("POST", "/propose", body={"summary": summary, "ops": ops or [], "relations": relations or []})
@@ -1386,11 +2181,21 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
 
     @wiki_tool(
         name="wiki_add_question",
+        **_hints(read=False),
         description=(
-            "위키 질문 대기열에 물음을 남긴다(같은 물음이면 물은 수만 오른다). 범위는 비면 나만. → {id, asked_count, created, audience}"
+            "MX 백서 AI 위키의 질문 대기열에 물음 하나를 남긴다 — 위키가 아직 답하지 못하는 것을 적어 두면 원천을 보탤 사람 · "
+            "점검이 본다. 같은 물음이 이미 있으면 새로 만들지 않고 물은 수만 오른다.\n\n"
+            "언제 쓰나 — wiki_ask 가 답하지 못했는데 다른 사람도 보게 남기고 싶을 때(wiki_ask 가 남기는 질문은 나만 본다), 위키에 "
+            "채워야 할 주제를 적을 때. 대기열을 보려면 wiki_questions, 답이 있으면 바로 wiki_submit_source 로 원천을 들인다.\n\n"
+            "돌려주는 꼴 — {id, asked_count, created, audience}. created=false 면 같은 물음에 물은 수가 오른 것이다. 보이기 범위는 "
+            "비우면 나만 — 내 토큰 밖은 막힌다. 쓰기 권한(write scope) 토큰이 필요하다."
         ),
     )
-    def wiki_add_question(text: str, priority: int = 3, audience: list[str] | None = None) -> dict[str, Any]:
+    def wiki_add_question(
+        text: Annotated[str, Field(min_length=2, max_length=2000, description="물음(2 ~ 2,000자)")],
+        priority: Annotated[int, Field(ge=1, le=5, description="중요도(1 ~ 5, 기본 3 — 클수록 급하다)")] = 3,
+        audience: _WikiAudience = None,
+    ) -> _WIKI_QUESTION:
         client = _make_client()
         _require_token(client)
         data, _ = client.wiki("POST", "/questions", body={"text": text, "priority": priority,

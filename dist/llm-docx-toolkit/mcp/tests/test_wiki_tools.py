@@ -108,6 +108,17 @@ def test_wiki_read_joins_blocks_and_citations(server_mod) -> None:
     assert seen == ["with=citations"] and res["kind"] == "entity"
 
 
+def test_wiki_read_says_when_it_cut_a_paragraph(server_mod) -> None:
+    long_text = "가" * 1501
+    doc = {"content": {"title": "t", "sections": [{"id": "S1", "title": "요약", "blocks": [
+        {"id": "B1", "type": "paragraph", "text": long_text}, {"id": "B2", "type": "callout", "text": "짧다"}]}]}}
+    _use(server_mod, {("GET", "/api/v1/wiki/pages/p"): lambda r: _Resp({"kind": "concept"}),
+                      ("GET", "/api/v1/documents/p"): lambda r: _Resp(doc)})
+    long_block, short_block = _call(server_mod.build_server(), "wiki_read", {"slug": "p"})["sections"][0]["blocks"]
+    assert long_block["text"] == long_text[:1500] and long_block["truncated"] is True  # 조용히 자르지 않는다
+    assert "truncated" not in short_block
+
+
 def test_wiki_ask_and_search_and_log(server_mod) -> None:
     asked: dict[str, Any] = {}
 
@@ -170,7 +181,7 @@ def test_wiki_write_tools_post_bodies(server_mod) -> None:
     _use(server_mod, {("POST", "/api/v1/wiki/fileback"): keep("fileback"), ("POST", "/api/v1/wiki/propose"): keep("propose"),
                       ("POST", "/api/v1/wiki/questions"): keep("question"), ("POST", "/api/v1/wiki/sources"): keep("source")})
     s = server_mod.build_server()
-    _call(s, "wiki_fileback", {"question": "q", "answer": "a", "citations": [{"slug": "p", "block_id": "B1", "n": 1}]})
+    _call(s, "wiki_fileback", {"question": "물음?", "answer": "a", "citations": [{"slug": "p", "block_id": "B1", "n": 1}]})
     _call(s, "wiki_propose", {"summary": "s", "ops": [{"op": "block.delete", "doc": "p", "block_id": "B1", "why": "w"}]})
     _call(s, "wiki_add_question", {"text": "물음"})
     _call(s, "wiki_submit_source", {"envelope": {"schema": "mxwp-source/1"}, "ingest": False})
