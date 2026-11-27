@@ -600,9 +600,9 @@ class MxwpClient:
     # 전용 raw-bytes 경로 — 응답을 파싱하지 않고 그대로 파일로 쓴다.
 
     def export_document(
-        self, slug: str, fmt: str, out_path: str,
+        self, slug: str, fmt: str, out_path: str | None,
     ) -> dict[str, Any]:
-        """POST /api/v1/exports/{fmt} {slug} → 바이너리 응답을 out_path 로 저장.
+        """POST /api/v1/exports/{fmt} {slug} → 바이너리 응답을 out_path 로 저장(None 이면 저장하지 않는다).
 
         fmt: docx | pptx | pdf | markdown. 응답 헤더의 X-Export-Download-Url /
         X-Export-Artifact-Id 도 반환. write scope 토큰 필요(POST 라서).
@@ -628,8 +628,9 @@ class MxwpClient:
                 f"API 서버에 연결할 수 없습니다: {self.base_url} ({e.reason})"
             ) from e
         data = resp.read()  # ★ json 파싱 금지 — 바이너리
-        with open(out_path, "wb") as f:
-            f.write(data)
+        if out_path:
+            with open(out_path, "wb") as f:
+                f.write(data)
         h = resp.headers
         return {
             "path": out_path,

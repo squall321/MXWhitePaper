@@ -1165,7 +1165,9 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
     def export_document(slug: str, format: str = "docx", out_path: str = "") -> dict[str, Any]:
         client = _make_client()
         _require_token(client)
-        out = out_path or f"{slug}.{format}"
+        # http 모드(게이트웨이)는 서버 컨테이너에 파일을 쓰지 않는다 — out_path 가 부른 사람의 PC 가 아니라 서버 쪽 경로라
+        # 리포 마운트(/workspace)의 파일을 덮어쓸 수 있었다. 받는 길은 download_url 이다. stdio 는 사용자 PC 에 저장한다.
+        out = None if http else (out_path or f"{slug}.{format}")
         return client.export_document(slug, format, out)
 
     # ── AI 위키(wiki_* — docs/llm-wiki W6, CONTRACTS §7) ───────────────

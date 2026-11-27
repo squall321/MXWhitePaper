@@ -146,6 +146,23 @@ def test_export_document_writes_binary(server_mod, tmp_path) -> None:
     assert Path(out).read_bytes()[:4] == b"PK\x03\x04"  # 유효 zip/docx 매직
 
 
+def test_export_document_http_mode_writes_nothing_on_the_server(server_mod, tmp_path, monkeypatch) -> None:
+    # http 모드(게이트웨이)의 out_path 는 서버 컨테이너 경로다 — 리포 마운트의 파일을 덮어쓸 수 있었다. 받는 길은 download_url.
+    hdrs = Message()
+    hdrs["X-Export-Artifact-Id"] = "art-2"
+    hdrs["X-Export-Download-Url"] = "/api/v1/exports/artifacts/art-2"
+    _use(server_mod, ScriptedOpener({("POST", "/api/v1/exports/markdown"): lambda r: _Resp(raw=b"# x", headers=hdrs)}))
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "victim.py"
+    target.write_text("keep = True\n")
+    res = _call(server_mod.build_server(http=True), "export_document",
+                {"slug": "report-x", "format": "markdown", "out_path": str(target)})
+    assert target.read_text() == "keep = True\n"
+    assert list(tmp_path.iterdir()) == [target]  # 기본 이름(<slug>.<format>)으로도 남기지 않는다
+    assert res["path"] is None and res["size"] == 3
+    assert res["download_url"] == "/api/v1/exports/artifacts/art-2"
+
+
 def test_export_document_requires_token(server_mod) -> None:
     opener = ScriptedOpener({})
     _use(server_mod, opener, token="")
