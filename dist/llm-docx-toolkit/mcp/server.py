@@ -76,6 +76,12 @@ try:
 except ImportError:  # pragma: no cover — 낡은 SDK
     _WIKI_READ = {}
 
+# 세션을 쥐지 않는다 — 재기동 · 여러 대에서 끊기지 않는다. 서버 → 클라이언트 채널(알림 · sampling · elicitation)을 쓰지 않아 잃는
+# 것이 없다. 인자가 없는 낡은 SDK 는 예전처럼 뜬다.
+_STATELESS: dict[str, Any] = (
+    {"stateless_http": True} if "stateless_http" in inspect.signature(FastMCP.__init__).parameters else {}
+)
+
 # The FastMCP instance, stashed by build_server() so per-request helpers can
 # reach the active request context (http mode). None until build_server runs.
 _MCP: FastMCP | None = None
@@ -405,7 +411,7 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
     Factored out so tests can instantiate without touching argparse / stdio.
     """
     global _MCP
-    mcp = FastMCP("mxwp-rag")
+    mcp = FastMCP("mxwp-rag", **_STATELESS)
     # http 모드는 게이트웨이로 여럿이 부르는 서버다 — 서버 쪽 경로를 읽는 도구(import_file · upload_image · extract_pptx_images)를
     # 싣지 않는다. 그 경로는 부른 사람의 PC 가 아니라 서버 컨테이너(운영 계정 홈 · /tmp · /workspace)라, 다른 플랫폼의 파일을
     # 읽어 문서로 옮기거나 있는지 떠볼 수 있었다(10-27 cae00 요청 MW-02). PC 파일은 RA prepare_upload 길로 올린다.

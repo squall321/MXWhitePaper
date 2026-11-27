@@ -123,6 +123,12 @@ def test_registers_tools_resource_template_and_prompt(server_mod) -> None:
     assert [p.name for p in prompts] == ["mxwp_system_prompt"]
 
 
+def test_server_is_stateless(server_mod) -> None:
+    # 세션을 쥐지 않는다 — 재기동 · 여러 대에서 끊기지 않는다(stdio 에는 영향 없다)
+    assert server_mod.build_server(http=True).settings.stateless_http is True
+    assert server_mod.build_server().settings.stateless_http is True
+
+
 # ── tool call: bm25 query for Korean term ───────────────────────────
 
 
