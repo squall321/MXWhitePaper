@@ -216,6 +216,10 @@ apptainer exec instance://mxwp_api bash -lc \
 - `--http` 가 transport 를 streamable-http 로 바꾼다 (없으면 stdio — 기존 동작).
   `--host`/`--port` 로 바인드 주소 지정 (기본 `127.0.0.1:8765`). 엔드포인트는
   `/mcp` 에 마운트된다.
+- 서버는 **세션을 쥐지 않는다**(`stateless_http`) — `Mcp-Session-Id` 가 없어 서버를 다시 띄우거나 여러 대로 늘려도
+  클라이언트가 끊기지 않는다. 도구마다 읽기 · 쓰기 표지(readOnlyHint …)와 결과 스키마(outputSchema)를 싣는다.
+- http 모드의 `export_document` 는 서버에 파일을 남기지 않고 `download_url` 만 돌려준다(`out_path` 는 무시 — 서버 쪽
+  경로라서). 사용자 PC 의 stdio 는 그대로 `out_path` 에 저장한다.
 - 서버는 API 와 **같은 인스턴스** 안에 떠서 `MXWP_API_URL=http://127.0.0.1:8800`
   으로 백엔드에 접근한다. 요청마다 클라이언트의 `Authorization: Bearer` 를
   백엔드로 forward 하므로 env 에 토큰을 둘 필요가 없다.

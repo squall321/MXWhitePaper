@@ -431,6 +431,23 @@ invalid_token 401) + 스냅숏 덮어쓰기 + 소속→팀 = 8 묶음 (cycle 19 
   `validate_block` 은 이 검증만 단독 노출.
 - HTTP 는 stdlib urllib 만 사용 (바이너리 의존성 최소). 에러 envelope 은
   사람이 읽을 메시지로 변환.
+- **세션을 쥐지 않는다(11-27 MCP 현대화 1단계)** — `FastMCP(..., stateless_http=True)`(`_STATELESS`, 인자를 모르는 낡은 SDK 는
+  예전처럼). initialize 응답에 `Mcp-Session-Id` 가 없다. 서버 → 클라이언트 채널(elicitation · sampling · list_changed · roots ·
+  progress · 로그)을 하나도 쓰지 않아 잃는 것이 없고, 늦게 싣는 위키 도구도 알림 없이 표에 넣기만 한다. 2단계(SDK 2.x · dual-era ·
+  오류 꼴 P3)는 아직 — 게이트웨이가 `인증 실패 (401): …` 문구를 읽어 위임을 다시 발급하므로 오류 꼴은 게이트웨이와 함께 바꾼다.
+- **도구 계약(포털 `docs/mcp-modernize/contract.md` C1 ~ C9)** — 지키는 것은 [[dist/llm-docx-toolkit/mcp/tests/test_contract.py]].
+  설명은 무엇 · 언제 · 형제 도구 · 돌려주는 꼴 · 한도(400 ~ 1,500자, 이력 · 결정 번호 넣지 않음 — 그것은 코드 주석 · 이 lat 에).
+  인자는 `Annotated[…, Field(description=…)]`, 닫힌 어휘는 `Literal`, 정수는 경계. 표지는 `_hints(read=…, destructive=…,
+  idempotent=…, world=…)` 로 모든 도구에 — 게이트웨이가 읽기 전용 PAT 에 readOnlyHint 도구만 연다(쓰는 도구에 붙이면 구멍이다).
+  ★ 결과 스키마는 **문서 꼴**이다 — `_obj_out`(RootModel 의 `json_schema_extra`) · `_list_out`(`WithJsonSchema`)로 필드만 적고 런타임
+  타입은 dict · list 그대로다. SDK 1.x 는 반환 타입이 모델이면 결과를 검증하고(어긋나면 도구 오류) TypedDict 는 모르는 키를 버리기
+  때문이다. 대신 게이트웨이의 파이썬 클라이언트가 structuredContent 를 outputSchema 로 검증하므로 API 가 넘기는 값은 `_any`(꼴
+  단정 없음)나 null 허용(`_f`)으로, required 는 이 서버가 스스로 짓는 키만 둔다. 반환 타입 별칭 · 인자 별칭은 모듈 전역에 둔다 —
+  `from __future__ import annotations` 라 SDK 가 글자 주석을 모듈 전역에서 푼다(build_server 안의 지역 이름은 못 찾는다).
+- **경계는 두 가지로 단다** — API 가 거부하던 범위는 `Field(ge=, le=)` 로 강제(같은 결과), MCP 가 조용히 줄이던 범위(`wiki_graph.depth`
+  ≤ 2 · `wiki_log.n` · `wiki_lint_report.limit` · `wiki_questions.limit` ≤ 200)와 상한이 없던 `query_rules.k` 는 `json_schema_extra` 의
+  minimum · maximum 으로 스키마에만 적고 줄이기는 그대로다 — 예전에 받던 값을 막지 않는다.
+- **http 모드의 `export_document` 는 서버에 파일을 남기지 않는다(11-27)** — 자세히는 [[export]].
 
 ## 자주 묻는 것 / 함정
 

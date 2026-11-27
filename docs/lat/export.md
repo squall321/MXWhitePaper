@@ -295,9 +295,12 @@ docx/pptx/pdf 응답은 **동기 + persist 병행**:
   응답을 로컬 파일로 저장**. ★ `api_client._send` 는 응답을 json.loads 하므로 바이너리에서
   깨진다 → [[dist/llm-docx-toolkit/mcp/api_client.py#export_document]] 는 `_send` 를 우회하는
   raw-bytes 전용 메서드(응답 미파싱, `open(...,'wb')`). write scope 필요(POST).
+  **http 모드(게이트웨이)는 저장하지 않는다** — `out_path` 가 부른 사람의 PC 가 아니라 `mxwp_api` 인스턴스 안의 경로라
+  리포 마운트(`/workspace`)의 파일을 내보내기 바이트로 덮어쓸 수 있었다. `out_path=None` 을 넘겨 `{path: None, size,
+  format, artifact_id, download_url}` 만 돌려준다 — 받는 길은 `download_url`. stdio(사용자 PC)는 그대로 저장한다.
 - 데이터 증강 도구(보고서 근거): `search_documents` / `search_knowledge` /
   `get_glossary_term` / `list_glossary` / `get_backlinks` — 검색/용어/백링크를 MCP 로 노출
   ([[dist/llm-docx-toolkit/mcp/api_client.py]] 얇은 GET 래퍼).
 - openapi 함정: `POST /exports/docx` 200 이 application/json 으로 오선언 — 실제는 zip(PK)
   바이너리. openapi 기반 자동 클라이언트는 json 디코드하면 깨진다.
-- 테스트: [[dist/llm-docx-toolkit/mcp/tests/test_report_tools.py]] (7).
+- 테스트: [[dist/llm-docx-toolkit/mcp/tests/test_report_tools.py]] (8 — http 모드가 서버에 파일을 남기지 않는 것 포함).
