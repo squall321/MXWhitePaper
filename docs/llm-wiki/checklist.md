@@ -3,6 +3,11 @@
 > 단계 · 완료 기준은 [request.md](request.md) §9. 포털 · 게이트웨이 · 에이전트 서버 몫은 HWAXPortal `docs/mxwp-wiki/checklist.md`.
 
 ## 지금 지킬 것
+- [ ] **8차 판 고정(2026-12-01~, 포털 hwaxportal-71 — 사용자 지시 11-30 「다 올리게끔 해」 로 실은 판을 cae00 이 update-all 한 번에 받는다)** —
+  origin main 을 `716791e` 그대로 두고 Drive 이미지(`images-to-drive.sh` · `toolkit-to-drive.sh`)도 올리지 않는다(Drive 는
+  `images-20261031-073148Z` 그대로). 로컬 커밋 · 가지 작업은 된다. **해제 — 포털 편지함 `docs/cae00-inbox/2026-12-01.md` 4절 7번(update-all 을
+  끝냈다는 한 줄)의 답을 포털 세션(hwaxportal-71 · 87)이나 사용자가 알릴 때**(그때 이 줄을 [x] 로 바꾸고 쌓인 커밋을 push 한다). 같은 글
+  4절 3번(다시 뜬 뒤 `mcp` 판)도 그때 본다 — 1.27.x 보다 낮으면 stateless · 표지 · 결과 스키마가 빠진 채 뜬다.
 - [x] **풀림 11-25 — 5차 라운드 동결(2026-11-24~, 포털 hwaxportal-87 · 실은 판 main `d755a00`)도 사용자 결정으로 풀렸다(cae00 update-all
   끝 코드 0 — hwaxportal-71 이 알림). 동결 동안 쌓인 커밋은 없었다.**
 - [x] **풀림 11-23 — hwaxportal-87 이 cae00 수신(사용자가 11-22 라운드 판으로 update-all 을 끝냄)을 알렸다. 11-12 hwaxportal-a5 동결도 함께 풀림.**
