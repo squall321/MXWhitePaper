@@ -21,6 +21,8 @@
 - [x] 보안 — http 모드의 `export_document` 가 서버 컨테이너 경로에 파일을 쓰지 않게(`b588a71`)
 - [x] 전체 시험(105 통과 · live 8 skip) · 결과 48건을 outputSchema 로 jsonschema 검증(어긋남 0) · http 위 실측(:8766 — 세션 id 없음 ·
   도구 41 · 표지 41 · 결과 스키마 41 · 인자 설명 97/97 · 401 문구 그대로) · lat core §7 · lat export · mcp/README
-- [ ] 커밋 · push(동결 확인) · 71 · 87 에 커밋과 항목별 한 줄
+- [x] 커밋 · push(동결 확인) · 71 · 87 에 커밋과 항목별 한 줄 — origin main `716791e`(11-30, mxwhitepaper-26 이 그 사용자 지시로 올림 —
+  이 세션 push 는 권한 검사기에 막혔다). 71 은 받음. 87 은 수신함이 차서 못 받아 71 경유. dev :8765 재기동 뒤 실측 같음(세션 id 없음 · 도구 · 표지 ·
+  결과 스키마 41). cae00 은 update-all 이 mxwp-mcp 를 다시 올린다 — 손으로 할 일은 박스 `~/.local` 의 mcp 판 확인뿐
 - [ ] 다음 — 2단계(SDK 2.x · dual-era · P3 오류 꼴)는 포털 2단계 청이 오면. 목록 도구의 total · next_cursor(결과 꼴이 목록이라 바꾸면
   게이트웨이 · 루틴이 깨진다 — 새 판 도구로)
