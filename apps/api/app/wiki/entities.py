@@ -23,9 +23,11 @@ from app.core.errors import Conflict, NotFound, ValidationFailed
 from app.repos import document_repo
 from app.wiki import audience
 from app.wiki.apply import ApplyConflict, short_cs
-from app.wiki.resolve import strong_key
+from app.wiki.resolve import CANDIDATE_MIN, normalize, similarity, strong_key
 
 _EXT_KEY = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
+_RESOLVE_SHOW = 10  # 판정이 싣는 후보 상한(수는 count 에 다)
+_NEAR_SHOW = 3  # 맞는 것이 없을 때 싣는 짐작(글자가 비슷한 것) 상한
 _VISIBLE = f"""(CAST(:_aud_all AS boolean) OR EXISTS (
     SELECT 1 FROM wiki_pages _ep JOIN documents d ON d.id = _ep.doc_id
      WHERE _ep.entity_id = e.id AND d.status <> 'archived' AND {audience.visible_sql('d')}))"""
@@ -115,6 +117,84 @@ async def get_entity(s: AsyncSession, entity_id: str) -> dict[str, Any]:
         SELECT id, canonical_name FROM wiki_entities WHERE merged_into = CAST(:i AS uuid) ORDER BY canonical_name
     """), {"i": e["id"]})).all()] if out["full"] else []
     return out
+
+
+def _pick(e: dict[str, Any], pages: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"id": e["id"], "name": e["name"], "type_key": e["type_key"], "type_label": e["type_label"],
+            "pages": [{"slug": p["slug"], "title": p["title"]} for p in pages]}
+
+
+async def resolve_name(s: AsyncSession, *, name: str, type_key: str | None) -> dict[str, Any]:
+    """이름 하나 → 엔티티 판정 — exact(하나) · candidates(여럿 — 고르지 않는다) · none(까닭 · 글자가 비슷한 짐작).
+
+    차례는 좁은 것부터 외부 id → 이름 · 별칭(정규화 같음) → 열쇠(구두점까지 뺌) → 들어 있음이고, 앞 단계에서 걸리면 뒤는 보지
+    않는다. 한 단계에서 하나면 exact, 둘 이상이면 candidates, 들어 있음은 하나여도 candidates(짐작이다). 이름과 별칭을 한 단계로
+    묶은 것은 유형 없이 부를 때 다른 유형의 별칭이 이름을 말없이 이기지 않게 하려는 것이다. 외부 id · 별칭은 그 엔티티를 full 로
+    보는 사람에게만 맞춘다 — 목록이 별칭을 admin 에게만 찾게 한 까닭과 같다.
+    """
+    viewer = audience.current_viewer()
+    needle = name.strip()
+    if not needle:
+        raise ValidationFailed("name 이 비었다")
+    head: dict[str, Any] = {"text": needle, "type": type_key or None, "entity": None, "candidates": [], "count": 0}
+
+    def none(why: str, say: str, near: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        return {**head, "verdict": "none", "via": None, "why": why, "say": say, "near": near or []}
+
+    if type_key and not (await s.execute(text("SELECT 1 FROM wiki_entity_types WHERE key = :t"), {"t": type_key})).first():
+        return none("unknown_type", f"그런 유형이 없다: {type_key}")
+    where, params = ["e.status = 'active'", _VISIBLE], audience.sql_params()
+    if type_key:
+        where.append("e.type_key = :t")
+        params["t"] = type_key
+    rows = [_row(r) for r in (await s.execute(text(f"""
+        SELECT {_COLS} FROM wiki_entities e JOIN wiki_entity_types t ON t.key = e.type_key
+         WHERE {' AND '.join(where)} ORDER BY e.type_key, lower(e.canonical_name)
+    """), params)).all()]
+    if not rows:
+        return none("empty_type" if type_key else "empty",
+                    f"유형 {type_key} 에 볼 수 있는 엔티티가 없다" if type_key else "볼 수 있는 엔티티가 없다")
+
+    def names(e: dict[str, Any]) -> list[str]:
+        return [e["name"], *(e["aliases"] if _full(e["audience"], viewer) else [])]
+
+    def score(e: dict[str, Any]) -> float:
+        return round(max(similarity(needle, n) for n in names(e)), 3)
+
+    async def verdict(found: list[dict[str, Any]], via: str) -> dict[str, Any]:
+        if len(found) == 1 and via != "contains":
+            e = found[0]
+            if via == "name" and normalize(e["name"]) != norm:
+                via = "alias"
+            entity = _out(e, (await _pages(s, [e["id"]])).get(e["id"], []), viewer)
+            return {**head, "verdict": "exact", "via": via, "entity": entity, "count": 1,
+                    "say": "하나로 정해졌다 — 이 엔티티를 쓴다"}
+        shown = sorted(found, key=lambda e: (-score(e), e["type_key"], e["name"].lower()))[:_RESOLVE_SHOW]
+        pages = await _pages(s, [e["id"] for e in shown])
+        return {**head, "verdict": "candidates", "via": via, "count": len(found),
+                "candidates": [_pick(e, pages.get(e["id"], [])) for e in shown],
+                "say": "고르지 말고 사람에게 어느 것인지 물을 것" + (" — 이름에 들어 있음으로만 걸렸다(짐작)" if via == "contains" else "")}
+
+    norm, key = normalize(needle), strong_key(needle)
+    steps: list[tuple[str, Any]] = [
+        ("ext", lambda e: _full(e["audience"], viewer) and any(normalize(str(v)) == norm for v in (e["ext_ids"] or {}).values())),
+        ("name", lambda e: any(normalize(n) == norm for n in names(e))),
+    ]
+    if key:  # 구두점뿐인 이름은 열쇠가 비어 무엇에나 들어 있다
+        steps += [("key", lambda e: any(strong_key(n) == key for n in names(e))),
+                  ("contains", lambda e: any(key in strong_key(n) for n in names(e)))]
+    for via, hit in steps:
+        found = [e for e in rows if hit(e)]
+        if found:
+            return await verdict(found, via)
+    near = sorted(((score(e), e) for e in rows), key=lambda h: (-h[0], h[1]["name"].lower()))
+    near = [(sc, e) for sc, e in near if sc >= CANDIDATE_MIN][:_NEAR_SHOW]
+    pages = await _pages(s, [e["id"] for _sc, e in near])
+    say = "맞는 것이 없다 — 오타인지, 아직 위키에 없는 것인지 사람에게 물을 것"
+    if near:
+        say += (" · 글자가 비슷한 것: " + " · ".join(f"「{e['name']}」" for _sc, e in near)
+                + "(near — 짐작이다. 사람이 맞다고 하면 그 id 를 쓴다)")
+    return none("no_match", say, [{**_pick(e, pages.get(e["id"], [])), "score": sc} for sc, e in near])
 
 
 class EntityPatch(BaseModel):

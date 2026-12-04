@@ -299,6 +299,16 @@ async def get_entity_duplicates(user: dict[str, Any] = Depends(require_reader), 
     return envelope(data=await entities.duplicates(s))
 
 
+@router.get("/entities/resolve")
+async def resolve_entity(
+    name: str = Query(..., min_length=1, max_length=200),
+    type: str | None = Query(None, max_length=60),
+    _: dict[str, Any] = Depends(require_reader),
+    s: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    return envelope(data=await entities.resolve_name(s, name=name, type_key=type or None))
+
+
 @router.get("/entities/{entity_id}")
 async def get_entity(entity_id: UUID, _: dict[str, Any] = Depends(require_reader),
                      s: AsyncSession = Depends(get_db)) -> dict[str, Any]:

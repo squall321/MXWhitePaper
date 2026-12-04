@@ -281,3 +281,54 @@ def test_wiki_off_answer_points_elsewhere(server_mod) -> None:
     with pytest.raises(ToolError) as e:
         _call(server_mod.build_server(), "wiki_index", {})
     assert "search_documents" in str(e.value) and "WIKI_ENABLED" not in str(e.value)
+
+
+def _pick(eid: str, name: str, type_key: str) -> dict[str, Any]:
+    return {"id": eid, "name": name, "type_key": type_key, "type_label": type_key, "pages": []}
+
+
+def test_wiki_entity_hands_back_the_verdict_without_picking(server_mod) -> None:
+    asked: list[dict[str, list[str]]] = []
+
+    def resolve(verdict: dict[str, Any]) -> Callable[[Any], Any]:
+        def handler(req):
+            asked.append(parse_qs(urlsplit(req.full_url).query))
+            return _Resp(verdict)
+        return handler
+
+    cands = {"text": "힌지", "verdict": "candidates", "via": "name", "entity": None, "count": 2,
+             "say": "고르지 말고 사람에게 어느 것인지 물을 것",
+             "candidates": [_pick("e1", "힌지", "part"), _pick("e2", "힌지", "failure-mode")]}
+    _use(server_mod, {("GET", "/api/v1/wiki/entities/resolve"): resolve(cands)})  # 한 건 읽기를 부르면 ScriptedOpener 가 깨진다
+    res = _call(server_mod.build_server(), "wiki_entity", {"name": "힌지", "type": "part"})
+    assert (res["verdict"], res["via"], res["entity"], res["relations"], res["count"]) == ("candidates", "name", None, [], 2)
+    assert [c["id"] for c in res["candidates"]] == ["e1", "e2"] and "물을 것" in res["say"]
+    assert asked[-1] == {"name": ["힌지"], "type": ["part"]}
+
+    none = {"text": "힌즈", "verdict": "none", "via": None, "entity": None, "candidates": [], "count": 0, "why": "no_match",
+            "say": "맞는 것이 없다", "near": [{**_pick("e1", "힌지", "part"), "score": 0.5}]}
+    _use(server_mod, {("GET", "/api/v1/wiki/entities/resolve"): resolve(none)})
+    res = _call(server_mod.build_server(), "wiki_entity", {"name": "힌즈"})
+    assert (res["verdict"], res["why"], res["entity"], res["note"], res["near"][0]["id"]) == ("none", "no_match", None, "맞는 것이 없다", "e1")
+    assert asked[-1] == {"name": ["힌즈"]}  # 유형을 비우면 보내지 않는다
+
+
+def test_wiki_entity_reads_the_one_it_resolved(server_mod) -> None:
+    exact = {"text": "HB01", "verdict": "exact", "via": "alias", "entity": {"id": "e1", "name": "힌지 브래킷"}, "candidates": [],
+             "count": 1, "say": "하나로 정해졌다"}
+    ent = {"id": "e1", "name": "힌지 브래킷", "pages": [{"slug": "ent-part-a", "title": "힌지 브래킷"}]}
+    triples = [{"subject_slug": "ent-part-a", "predicate": "의 일부다", "predicate_key": "part-of", "object_slug": "ent-pm-b", "source": "wiki"},
+               {"subject_slug": "ent-part-a", "predicate": "인용한다", "predicate_key": None, "object_slug": "x", "source": "manual"}]
+    handlers = {("GET", "/api/v1/wiki/entities/e1"): lambda req: _Resp(ent), ("GET", "/api/v1/triples"): lambda req: _Resp(triples)}
+    _use(server_mod, {**handlers, ("GET", "/api/v1/wiki/entities/resolve"): lambda req: _Resp(exact)})
+    res = _call(server_mod.build_server(), "wiki_entity", {"name": "HB01"})
+    assert (res["verdict"], res["via"], res["entity"]["id"], res["candidates"], res["count"]) == ("exact", "alias", "e1", [], 1)
+    assert res["relations"] == [{"subject": "ent-part-a", "predicate": "의 일부다", "predicate_key": "part-of", "object": "ent-pm-b"}]
+
+    opener = _use(server_mod, handlers)  # id 로 부르면 판정 없이 그 한 건
+    res = _call(server_mod.build_server(), "wiki_entity", {"id": "e1", "name": "무시"})
+    assert (res["verdict"], res["via"], res["entity"]["id"]) == ("exact", "id", "e1")
+    assert all("/resolve" not in r.full_url for r in opener.requests)
+
+    with pytest.raises(ToolError, match="name · id"):
+        _call(server_mod.build_server(), "wiki_entity", {"name": "  "})

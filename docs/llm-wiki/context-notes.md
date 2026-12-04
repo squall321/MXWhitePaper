@@ -414,6 +414,39 @@
   이 기록만 push 했다. 이관 · 의존성 · `.def` 변경이 없어 Drive 는 그대로다. d755a00 의 `wiki.def`(프록시 기본값 뺌)는 다음에 wiki.sif 를
   지을 때 든다. 지금 Drive 의 wiki.sif 도 박스 `.env` 의 `MXWP_FALLBACK_PROXY` 를 먼저 쓰므로, 그 값이 있는 박스에서는 동작이 같다.
 
+## 2026-12-04 — `wiki_entity` 판정(포털 세션 hwaxportal-71 — 정본은 포털 `docs/ontology-first/PLAN.md` §9 · §11)
+
+- **청** — `wiki_entity` 가 이름 하나를 받으면 다섯 줄 검색의 첫 줄을 말없이 골랐다. 정본 허브 `object_resolve` 처럼 exact ·
+  candidates(고르지 않고 후보를 돌려줌) · none 을 가려 주면 포털 온톨로지 입구(`core_vocab.json` 의 `entry`)로 쓸 수 있다.
+- **판정은 API 가 한다.** 목록(`GET /entities?q`)은 이름에 q 가 들어 있으면 걸고 유형 → 가나다 차례로 세우며, 별칭은 admin 만
+  찾는다. 그래서 첫 줄은 가장 맞는 것이 아니라 가나다로 앞선 것이었고, MCP 가 목록만으로는 exact 를 가릴 수 없다(띄어쓰기가 다른
+  같은 이름 · 별칭 · 외부 id 를 놓친다). 새 창구 `GET /entities/resolve` 가 볼 수 있는 살아 있는 엔티티를 놓고 가린다.
+- **차례는 좁은 것부터** — 외부 id → 이름 · 별칭(정규화 같음) → 열쇠(구두점까지 뺀 이름 · 별칭) → 들어 있음. 앞 단계에서 걸리면 뒤는
+  보지 않는다. 한 단계에서 하나면 exact, 둘 이상이면 candidates, 들어 있음은 하나여도 candidates(짐작이다). 정규화 · 열쇠는 들이기
+  해석(`resolve.normalize` · `strong_key`)과 같다. 다만 이름과 별칭은 한 단계로 묶었다 — 들이기는 늘 유형을 알고 부르지만 이 창구는
+  유형 없이도 불려, 한 유형의 이름과 다른 유형의 별칭이 같을 때 별칭 쪽이 말없이 이기면 안 된다(둘 다 후보로).
+- **외부 id · 별칭은 그 엔티티를 `full` 로 보는 사람에게만 맞춘다.** 목록이 별칭을 admin 에게만 찾게 한 까닭(좁은 범위가 단 별칭이
+  있는지 넓은 사람이 떠보기)과 같다. `full` 이면 한 건 읽기가 별칭 · 외부 id 를 이미 보여 주므로 새는 것이 없다.
+- **칸 이름은 StepForge `onto_search(resolve=true)` 를 따른다** — `verdict` · `via` · `candidates` · `count` · `say` · `why` · `near`.
+  포털 입구가 두 앱의 판정을 같은 꼴로 읽게 하려는 것이다.
+- **MCP 는 고르지 않는다.** exact 일 때만 한 건 읽기와 위키 관계를 붙이고, candidates · none 에서도 `entity: null` · `relations: []`
+  를 늘 싣는다(결과 스키마 required 그대로 — 기존 호출부가 안 깨진다). none 은 옛 꼴의 `note` 도 그대로 싣는다. 계약 문서는
+  `POST /entities/resolve` 를 그렸으나 읽기라 GET 으로 지었고 CONTRACTS 를 고쳤다.
+- **확인** — API 위키 시험 184 통과(판정 둘 더함 — 갈래마다 · 좁은 외부 id 가 새지 않음 · 유형이 다른 같은 이름은 후보) · MCP 107 통과
+  · 8 skip · 시험 중 결과 41건을 outputSchema 로 검증해 어긋남 0 · lat 링크 544 · dev MCP 다시 띄움(세션 id 없음 · 도구 41 ·
+  `wiki_entity` 결과 스키마에 verdict). cae00 은 위키가 꺼져 있어 `wiki_*` 가 실리지 않는다 — 켠 뒤에 입구로 쓴다.
+- **함께 온 물음 셋(포털 `docs/project-insight-graph/PLAN.md` 의 MX 백서 세션 물음)의 답**
+  - ① 심의 원천의 맨 위 `subject_hints`(project — ext `sp_task` · part · product-model)로 그 과제 문서를 고치나 — **고친다.** 힌트는
+    종류와 상관없는 봉투 칸이고 문서 고르기(`resolve.targets`)가 힌트마다 그 엔티티 문서를 고른다. `project` 는 승인된 유형이고
+    `sp_task` 는 그 유형의 외부 id 칸(`sp_project` · `sp_task` · `ra_entity`)이다. 있는 과제는 외부 id → 별칭 → 이름 → 열쇠로 찾아 그
+    문서를 고치고, 없으면 새 과제 엔티티 · 문서를 짓는다. 다만 문서는 범위마다 한 장(원천 audience 의 문서)이고, 외부 id 칸 이름 · 값이
+    엔티티에 적힌 것과 같아야 같은 과제로 잇고, 고침은 들이기 계획 · 검토 규칙을 지난다. 심의 원천만 따로 다루는 코드는 없다.
+  - ② 설계 판(CAD 개정 · 보드 판) 유형 — 지금 계획에 없다(열넷에 없음). 더하는 길은 코드 없이 있다 — 유형 제안
+    (`POST /ontology/types`) → admin 승인. 더할지는 사용자 결정이라 물어 두었다.
+  - ③ cae00 위키 켜기 — 정해진 날이 없다. 위키는 기본 꺼짐이고(`.env` 는 리포 밖) 켜기는 사람 손이다(`WIKI_ENABLED` · 위키 LLM
+    끝점 `WIKI_LLM_*` · `WIKI_QUERY_LLM_*` · 워커 wiki.sif). W8 배포 줄이 아직이고 cae00 의 위키 LLM 끝점도 정해 적힌 곳이 없다.
+    날은 사용자 결정이다.
+
 ## 2026-10-25 — dev SSO 전용 켬(사용자 결정 · 포털 MW-D22)
 
 - `.env` 에 `MXWP_SSO_ONLY=true` · `MXWP_LOCAL_LOGIN_ALLOW=admin@mx.local`(e2e · 비상) · `PORTAL_LAUNCH_URL` 을 더했다. 진입 링크는 상대 주소가

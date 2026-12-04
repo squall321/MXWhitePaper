@@ -125,3 +125,12 @@
 - [ ] MW-06(cae00 선택) — 온톨로지 reliability-test 의 SP 대응 `plm_task.test_kind` 가 코어 칸과 다르다(그 칸이 없다). 코어 받는 코드(허브
   토큰 뒤)와 함께 새 이관으로 `wiki_entity_types.ext_axes` 를 고치고(0056 을 고쳐도 적용된 DB 는 안 바뀐다) SCHEMA-DRAFT §4 도 맞춘다.
   맞는 칸이 없으면 '—'
+
+## 포털 요청 12-04 — `wiki_entity` 판정(온톨로지 입구 · 포털 hwaxportal-71, 포털 `docs/ontology-first/PLAN.md` §9 · §11)
+- [x] API `GET /entities/resolve` — 이름 하나 → `verdict` exact · candidates · none(외부 id → 이름 · 별칭 → 열쇠 → 포함, 포함은 하나여도
+  후보). 외부 id · 별칭은 그 엔티티를 `full` 로 보는 사람에게만 맞춘다. none 은 까닭(`why`)과 비슷한 글자 짐작(`near`)
+- [x] MCP `wiki_entity` — 이름이면 판정을 그대로 싣고 고르지 않는다. exact 일 때만 엔티티 · 관계, 다른 갈래도 `entity: null` ·
+  `relations: []` 를 늘 싣는다(결과 스키마 required 그대로). 설명 · 결과 스키마는 계약 시험을 지난다
+- [x] 시험 — `apps/api/tests/test_wiki_entities.py`(갈래마다 · 보이기 · 새지 않음) · `mcp/tests`(판정 · 계약 · 결과를 스키마로 검증)
+- [x] lat wiki(Endpoints · Entities · MCP) · CONTRACTS §7 표 · mcp/README
+- [x] dev MCP(:8765) 다시 띄우기 · 커밋 · push · 71 에 물음 셋의 답과 착지 해시

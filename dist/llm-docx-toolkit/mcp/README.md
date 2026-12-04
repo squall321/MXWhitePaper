@@ -60,7 +60,7 @@ stdio MCP 서버. 두 가지를 한다:
 | `wiki_search(query)` | 읽기 | `{pages:[{slug, title, kind, via}], entities}` — 물음 속 엔티티 · 검색 |
 | `wiki_read(slug, with_citations=True)` | 읽기 | 절 · 블록(id · 글) + 블록별 근거 |
 | `wiki_source(id)` | 읽기 | 원천 한 건(범위 안일 때만) |
-| `wiki_entity(name? \| id?, type?)` | 읽기 | 엔티티 · 문서 · 위키 관계(깊이 1) |
+| `wiki_entity(name? \| id?, type?)` | 읽기 | 이름이면 판정(exact · candidates · none — 고르지 않는다) · exact 면 엔티티 · 문서 · 위키 관계(깊이 1) |
 | `wiki_graph(slug, depth≤2, predicates?)` | 읽기 | 위키 관계 이웃 |
 | `wiki_ask(question)` | 읽기 | 위키로 지은 답 + 각주 · 없으면 `miss` + 질문 id(나만 보는 질문) |
 | `wiki_log(n)` · `wiki_lint_report()` · `wiki_questions(status?)` | 읽기 | 기록 꼬리 · 점검 요약(W7) · 질문 대기열 |

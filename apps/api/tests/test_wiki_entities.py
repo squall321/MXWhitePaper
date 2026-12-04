@@ -181,3 +181,56 @@ async def test_merge_checks_fail(world: dict[str, Any]) -> None:
     assert narrow.json()["data"]["status"] == "failed" and verdicts["V4"] == "fail"  # 좁은 엔티티를 넓은 엔티티로 — 샌다
     assert types.json()["data"]["status"] == "failed" and "유형이 다르다" in json.dumps(types.json()["data"], ensure_ascii=False)
     assert unseen.status_code == 404 and approve.status_code == 409
+
+
+async def _resolve(c: AsyncClient, name: str, headers: dict[str, str], type_key: str | None = None) -> dict[str, Any]:
+    r = await c.get(f"{API}/entities/resolve", params={"name": name, **({"type": type_key} if type_key else {})},
+                    headers=headers)
+    assert r.status_code == 200, r.text
+    return r.json()["data"]
+
+
+async def test_resolve_name_verdicts(world: dict[str, Any]) -> None:
+    """이름 하나 → exact · candidates · none. 여럿이거나 들어 있음으로만 걸리면 고르지 않는다(포털 온톨로지 입구)."""
+    rd = world["reader"]["headers"]
+    async with _client() as c:
+        by_name = await _resolve(c, f"sus 301 {RUN}".upper(), rd)  # 띄어쓰기 · 대소문자가 달라도 같은 이름
+        by_ext = await _resolve(c, f"b1-{RUN}", rd)
+        by_alias = await _resolve(c, f"HB01 {RUN}", rd)
+        twins = await _resolve(c, f"힌지 브래킷 {RUN}", rd, "part")  # e1 · e2 — 띄어쓰기만 다른 중복
+        by_key = await _resolve(c, f"커버-글라스({RUN})", rd)  # 구두점까지 빼면 e5
+        part_of = await _resolve(c, f"글라스 {RUN}", rd)  # 들어 있음 — 하나여도 후보
+        typo = await _resolve(c, f"커버 글래스 {RUN}", rd)
+        wrong_type = await _resolve(c, f"SUS301 {RUN}", rd, "part")
+        no_type = await _resolve(c, "x", rd, "no-such-type")
+        blank = await c.get(f"{API}/entities/resolve", params={"name": "  "}, headers=rd)
+    assert (by_name["verdict"], by_name["via"], by_name["entity"]["id"]) == ("exact", "name", world["e4"])
+    assert [p["slug"] for p in by_name["entity"]["pages"]] == [f"ent-mat-e4{RUN}"] and by_name["candidates"] == []
+    assert (by_ext["verdict"], by_ext["via"], by_ext["entity"]["id"]) == ("exact", "ext", world["e1"])
+    assert (by_alias["verdict"], by_alias["via"], by_alias["entity"]["id"]) == ("exact", "alias", world["e2"])
+    assert (twins["verdict"], twins["via"], twins["entity"], twins["count"]) == ("candidates", "name", None, 2)
+    assert {x["id"] for x in twins["candidates"]} == {world["e1"], world["e2"]} and "물을 것" in twins["say"]
+    assert (by_key["verdict"], by_key["via"], by_key["entity"]["id"]) == ("exact", "key", world["e5"])
+    assert (part_of["verdict"], part_of["via"], [x["id"] for x in part_of["candidates"]]) == ("candidates", "contains", [world["e5"]])
+    assert (typo["verdict"], typo["why"], typo["near"][0]["id"], typo["entity"]) == ("none", "no_match", world["e5"], None)
+    assert typo["candidates"] == [] and "짐작" in typo["say"]
+    assert (wrong_type["verdict"], wrong_type["why"]) == ("none", "no_match")
+    assert (no_type["verdict"], no_type["why"]) == ("none", "unknown_type")
+    assert blank.status_code == 422
+
+
+async def test_resolve_name_hides_what_the_reader_cannot_see(world: dict[str, Any]) -> None:
+    """좁은 범위의 외부 id 는 그 범위 사람에게만 걸리고, 다른 유형의 이름과 별칭이 같으면 어느 쪽도 고르지 않는다."""
+    async with session_scope() as s:
+        twin = await _entity(s, "material", f"HB01 {RUN}", ["org"])  # e2 의 별칭과 같은 이름(유형이 다르다)
+        await _page(s, f"ent-mat-hb01{RUN}", f"엔티티 시험 hb01{RUN}", ["org"], twin)
+        await s.commit()
+    async with _client() as c:
+        hidden = await _resolve(c, f"B3-{RUN}", world["reader"]["headers"])
+        seen = await _resolve(c, f"B3-{RUN}", world["aff"]["headers"])
+        tie = await _resolve(c, f"HB01 {RUN}", world["reader"]["headers"])
+        part = await _resolve(c, f"HB01 {RUN}", world["reader"]["headers"], "part")
+    assert hidden["verdict"] == "none" and world["e3"] not in json.dumps(hidden) and "비밀" not in json.dumps(hidden, ensure_ascii=False)
+    assert (seen["verdict"], seen["via"], seen["entity"]["id"]) == ("exact", "ext", world["e3"])
+    assert (tie["verdict"], tie["count"]) == ("candidates", 2) and {x["id"] for x in tie["candidates"]} == {world["e2"], twin}
+    assert (part["verdict"], part["via"], part["entity"]["id"]) == ("exact", "alias", world["e2"])

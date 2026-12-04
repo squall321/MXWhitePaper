@@ -171,6 +171,7 @@ LLM 이 비어도(`llm: unset`) · 워커가 없어도 200 이다.
 | `POST /ontology/types` · `POST /ontology/predicates` | editor | 제안 → 201 `proposed`. 같은 key · slug 약어 409, 승인되지 않은 상위 · 정의역 · 치역 유형 422 |
 | `POST /ontology/{types\|predicates}/{key}/approve` · `/reject` | admin | 제안 중인 것만(아니면 409). 거절은 `note` 꼭(422). 기록 `ontology` · 감사 `wiki.ontology.*` |
 | `GET /entities` · `GET /entities/{id}` | reader | 등록부 — `type` · `q`(이름, admin 은 별칭도) · `status` · `limit` · `offset` → `meta.total`. 줄마다 `full` · 볼 수 있는 문서(낡음 표시) · `full` 일 때만 별칭 · 외부 id · 속성, 한 건은 `merged_from` |
+| `GET /entities/resolve` | reader | `name`(≤200) · `type?` → 판정 `{text, type, verdict, via, entity, candidates[≤10], count, say, why?, near?}` — verdict 는 exact · candidates · none, 고르지 않는다([[#Entities]] 의 판정). 빈 이름 422 |
 | `PATCH /entities/{id}` | editor(`full`) | `{aliases?, ext_ids?}` 바꿔 넣기 — 같은 유형의 다른 엔티티와 겹치면 409, 칸 이름 꼴이 틀리면 422 |
 | `GET /entities/duplicates` | 검토자 | 같은 개체로 보이는 짝(이름 · 별칭 열쇠 · 같은 외부 id) — 둘 다 `full` 인 것만 |
 | `POST /entities/merge` | editor(둘 다 `full`) | `{from_id, into_id, note?}` → 201 변경 묶음(`human_request`, 늘 검토 — 검증에 걸리면 `failed`) |
@@ -370,7 +371,7 @@ slug `wiki-schema` 면 YAML 을 검사하고 틀리면 422(첫 까닭을 글에 
 | `wiki_index(kind?)` | `GET /index` → 목록 마크다운(갈래 하나로 거르기) |
 | `wiki_search(query)` · `wiki_ask(question)` | `GET /search` · `POST /ask` |
 | `wiki_read(slug)` | `GET /pages/{slug}` + `GET /documents/{slug}?with=citations` → 절 · 블록(id · 글 1500자) · 블록별 근거 |
-| `wiki_source(id)` · `wiki_entity(name \| id, type?)` · `wiki_graph(slug, depth≤2, predicates?)` | 원천 한 건 · 엔티티 + 위키 관계(깊이 1) · 서브그래프에서 위키 관계만 |
+| `wiki_source(id)` · `wiki_entity(name \| id, type?)` · `wiki_graph(slug, depth≤2, predicates?)` | 원천 한 건 · 엔티티(이름이면 `GET /entities/resolve` 판정을 그대로 — exact 일 때만 엔티티 + 위키 관계(깊이 1), 아니면 `entity: null` · `relations: []` 와 후보 · 까닭. 고르지 않는다) · 서브그래프에서 위키 관계만 |
 | `wiki_log(n)` · `wiki_lint_report(rule?, limit?)` · `wiki_questions(status?)` | 기록 꼬리 · `GET /lint/findings`(규칙별 수 · 마지막 점검 · 결함) · 질문 대기열 |
 | `wiki_submit_source` · `wiki_fileback` · `wiki_propose` · `wiki_add_question` | 쓰기(토큰 필요) — `/sources` · `/fileback` · `/propose` · `/questions` |
 
@@ -539,8 +540,10 @@ dev(LLM 없음 · 10-24) — 29 사례 중 결정적 15 건 100 % · 비슷한 �
 | 합치기 제안 | `human_request` 묶음 · 연산 `entity.merge{from, into, why}` · 계획에 두 엔티티의 그때 모습. 검증 — V6 늘 검토 · V7 같은 엔티티 · 유형이 다름 · 살아 있지 않음 · 같은 외부 id 칸의 값이 다름 · V4 `from` 범위 토큰이 `into` 범위에 없음(좁은 것을 넓은 것으로 — 샌다). 실패가 있으면 `failed`. 묶음 범위는 둘의 범위 합(org 뺌) |
 | 반영 | `from` → merged(`merged_into`) · `into` 별칭에 `from` 의 이름 · 별칭(열쇠가 같은 것은 빼고) · 없던 외부 id. `from` 의 문서는 `into` 로 다시 잇고, 같은 범위에 `into` 문서가 이미 있으면 옮겨 온 문서에 **낡음 표시만**(보관하지 않는다) — 보관 · 다시 들이기(`reingest` 원천 → `POST /ingest`)는 사람이 |
 | 되돌리기 | 문서 잇기 · 낡음 · `into` 별칭 · 외부 id 를 그 전으로, `from` 을 다시 active |
+| 판정 | [[src/app/wiki/entities.py#resolve_name]] — 이름 하나 → exact · candidates · none(온톨로지 입구 · MCP `wiki_entity`). 볼 수 있는 살아 있는 엔티티(유형을 주면 그 유형)를 놓고 외부 id → 이름 · 별칭(`normalize` 같음) → 열쇠(`strong_key` 같음) → 들어 있음 차례로, 앞 단계에서 걸리면 뒤는 안 본다. 한 단계에 하나면 exact(`via` = ext · name · alias · key), 둘 이상이면 candidates, 들어 있음은 하나여도 candidates(짐작). 이름과 별칭이 한 단계인 것은 유형 없이 부를 때 다른 유형의 별칭이 이름을 말없이 이기지 않게. 외부 id · 별칭은 `full` 인 엔티티에만 맞춘다. none 은 `why`(no_match · unknown_type · empty_type · empty)와 글자쌍 Dice `CANDIDATE_MIN` 이상의 짐작 `near` 셋까지. 칸 이름은 StepForge `onto_search(resolve=true)` 와 같다 |
 
-시험 [[apps/api/tests/test_wiki_entities.py]] — 보이기 · full · 고치기 · 겹침 · 중복 후보 · 합치기(검토 → 반영 → 해석 → 되돌리기) · V4 · V7.
+시험 [[apps/api/tests/test_wiki_entities.py]] — 보이기 · full · 고치기 · 겹침 · 중복 후보 · 합치기(검토 → 반영 → 해석 → 되돌리기) · V4 · V7 ·
+판정(갈래마다 · 좁은 외부 id 가 새지 않음 · 유형이 다른 같은 이름은 후보).
 
 ## Ontology
 

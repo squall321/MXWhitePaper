@@ -354,8 +354,26 @@ _WIKI_SOURCE = _obj_out("WikiSource", "원천 한 건(API 그대로)", {
     "kind": _any("원천 종류"),
     "payload": _any("본문"),
 })
-_WIKI_ENTITY = _obj_out("WikiEntity", "엔티티와 위키 관계", {
-    "entity": _any("엔티티 — 이름 · 별칭 · 유형 · 문서(pages) …, 못 찾으면 null"),
+_ENTITY_PICK = {"type": "object", "additionalProperties": True, "properties": {
+    "id": _f("string", "엔티티 id — wiki_entity(id=…) 로 한 건을 읽는다"),
+    "name": _f("string", "이름"),
+    "type_key": _f("string", "유형 key"),
+    "type_label": _f("string", "유형 이름"),
+    "pages": _any("볼 수 있는 위키 문서 — slug · title"),
+    "score": _f("number", "글자가 비슷한 정도(0 ~ 1, near 에만)"),
+}}
+_WIKI_ENTITY = _obj_out("WikiEntity", "엔티티 판정과 위키 관계", {
+    "verdict": _f("string", "판정 — exact(하나로 정해짐) · candidates(여럿 — 고르지 말고 물을 것) · none(없음)",
+                  enum=["exact", "candidates", "none", None]),
+    "via": _f("string", "무엇으로 맞았나 — id · ext(외부 id) · name · alias · key(구두점까지 뺀 이름) · contains(들어 있음)"),
+    "entity": _any("엔티티 — 이름 · 별칭 · 유형 · 문서(pages) …, exact 일 때만(그 밖은 null)"),
+    "candidates": {"type": ["array", "null"], "description": "후보(candidates 일 때 — 앞 10 개, 고르지 말고 사람에게 물을 것)",
+                   "items": _ENTITY_PICK},
+    "count": _f("integer", "판정에 걸린 엔티티 수"),
+    "say": _f("string", "다음에 할 일 한 줄"),
+    "why": _f("string", "none 의 까닭 — no_match · unknown_type · empty_type · empty"),
+    "near": {"type": ["array", "null"], "description": "none 일 때 글자가 비슷한 짐작(후보가 아니다 — 사람이 맞다고 하면 그 id 를 쓴다)",
+             "items": _ENTITY_PICK},
     "relations": {"type": "array", "description": "위키 관계(깊이 1)", "items": {
         "type": "object", "additionalProperties": True, "properties": {
             "subject": _f("string", "주어 문서 slug"),
@@ -363,7 +381,7 @@ _WIKI_ENTITY = _obj_out("WikiEntity", "엔티티와 위키 관계", {
             "predicate_key": _f("string", "술어 key"),
             "object": _f("string", "목적어 문서 slug"),
         }}},
-    "note": _f("string", "못 찾았을 때 까닭(그때만)"),
+    "note": _f("string", "못 찾았을 때 까닭(none 일 때만)"),
 }, ("entity", "relations"))
 _WIKI_GRAPH = _obj_out("WikiGraph", "위키 관계 이웃", {
     "root": {"type": "string", "description": "시작 문서"},
@@ -1938,28 +1956,40 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
         name="wiki_entity",
         **_hints(read=True),
         description=(
-            "MX 백서 AI 위키의 엔티티(제품 모델 · 부품 · 재료 · 불량 유형 · 해석 사례 …) 하나를 돌려준다 — 이름 · 별칭 · 외부 id(그 "
-            "범위를 볼 수 있는 사람만) · 이 엔티티의 위키 문서 · 위키 관계(깊이 1). id 로, 또는 이름(+유형)으로 찾는다 — 이름이면 "
-            "가장 맞는 하나를 고른다.\n\n"
-            "언제 쓰나 — 물음의 대상(예 'A 모델의 힌지')이 위키에서 무엇과 이어지는지 볼 때. 엔티티 후보를 여럿 보려면 "
-            "wiki_search(entities), 관계를 두 홉까지 펼치려면 wiki_graph, 엔티티 문서 본문은 wiki_read 다.\n\n"
-            "돌려주는 꼴 — {entity, relations:[{subject, predicate, predicate_key, object}]}. 못 찾으면 entity=null 과 note. name "
-            "· id 중 하나는 준다."
+            "MX 백서 AI 위키의 엔티티(제품 모델 · 부품 · 재료 · 불량 유형 · 과제 · 해석 사례 …) 하나를 돌려준다 — 이름 · 별칭 · 외부 "
+            "id(그 범위를 볼 수 있는 사람만) · 이 엔티티의 위키 문서 · 위키 관계(깊이 1). id 로 부르면 그 한 건이다. 이름(+유형)으로 "
+            "부르면 먼저 판정한다 — exact(하나로 정해짐 — 엔티티와 관계를 싣는다) · candidates(여럿이거나 이름에 들어 있음으로만 "
+            "걸림 — 고르지 않는다. 사람에게 어느 것인지 묻고 고른 id 로 다시 부른다) · none(없음 — 까닭 why 와 글자가 비슷한 짐작 "
+            "near, 짐작은 사람이 맞다고 할 때만 쓴다). 판정 차례는 외부 id → 이름 · 별칭 → 구두점까지 뺀 이름 → 들어 있음이다.\n\n"
+            "언제 쓰나 — 이름이 위키의 어느 엔티티인지 확인할 때(온톨로지 입구), 물음의 대상(예 'A 모델의 힌지')이 위키에서 무엇과 "
+            "이어지는지 볼 때. 엔티티 후보를 넓게 훑으려면 wiki_search(entities), 관계를 두 홉까지 펼치려면 wiki_graph, 엔티티 문서 "
+            "본문은 wiki_read 다.\n\n"
+            "돌려주는 꼴 — {verdict, via, entity, relations:[{subject, predicate, predicate_key, object}], candidates:[{id, name, "
+            "type_key, pages}], count, say, why?, near?}. exact 가 아니면 entity=null · relations=[] 이다. name · id 중 하나는 준다."
         ),
     )
     def wiki_entity(
-        name: Annotated[str, Field(max_length=200, description="엔티티 이름 · 별칭(200자까지). id 를 주면 무시")] = "",
-        id: Annotated[str, Field(description="엔티티 id(UUID) — wiki_search 의 entities[].id. 주면 이름보다 앞선다")] = "",
+        name: Annotated[str, Field(max_length=200, description="엔티티 이름 · 별칭 · 외부 id(200자까지). id 를 주면 무시")] = "",
+        id: Annotated[str, Field(description="엔티티 id(UUID) — wiki_search 의 entities[].id · 판정 후보의 id. 주면 이름보다 앞선다")] = "",
         type: Annotated[str, Field(description=(
             "이름으로 찾을 때 유형 key 로 좁힌다 — product-model · part · material · supplier · failure-mode · mechanism · "
-            "field-case · sim-case · reliability-test · countermeasure · concept …(위키 설정으로 늘어난다). 비우면 모든 유형"))] = "",
+            "field-case · sim-case · sim-type · reliability-test · countermeasure · project · dev-stage · concept …(위키 설정으로 "
+            "늘어난다). 비우면 모든 유형"))] = "",
     ) -> _WIKI_ENTITY:
         client = _make_client()
+        via = "id"
         if not id:
-            rows, _ = client.wiki("GET", "/entities", query={"q": name, "type": type or None, "limit": 5})
-            if not rows:
-                return {"entity": None, "relations": [], "note": f"엔티티 '{name}' 을 찾지 못했다"}
-            id = rows[0]["id"]
+            if not name.strip():
+                raise ValueError("name · id 중 하나는 준다")
+            got, _ = client.wiki("GET", "/entities/resolve", query={"name": name, "type": type or None})
+            got = got or {}
+            if got.get("verdict") != "exact":
+                out = {k: got.get(k) for k in ("verdict", "via", "candidates", "count", "say", "why", "near")}
+                out.update(entity=None, relations=[])
+                if got.get("verdict") == "none":
+                    out["note"] = got.get("say")
+                return out
+            id, via = got["entity"]["id"], got.get("via") or "name"
         ent, _ = client.wiki("GET", f"/entities/{quote(id, safe='')}")
         relations = []
         for page in (ent or {}).get("pages") or []:
@@ -1968,7 +1998,8 @@ def build_server(*, http: bool = False, wiki: bool | None = True) -> FastMCP:
                     if t.get("source") == "wiki":
                         relations.append({"subject": t.get("subject_slug"), "predicate": t.get("predicate"),
                                           "predicate_key": t.get("predicate_key"), "object": t.get("object_slug")})
-        return {"entity": ent, "relations": [dict(x) for x in {tuple(sorted(r.items())): r for r in relations}.values()]}
+        return {"verdict": "exact", "via": via, "entity": ent, "candidates": [], "count": 1,
+                "relations": [dict(x) for x in {tuple(sorted(r.items())): r for r in relations}.values()]}
 
     @wiki_tool(
         name="wiki_graph",
